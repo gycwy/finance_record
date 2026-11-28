@@ -1,0 +1,33 @@
+# Dependencies & build output
+node_modules/
+dist/
+.vite/
+coverage/
+
+# Android local config & build artifacts
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/.idea/
+*.iml
+
+# Binaries, keystores & personal data files
+*.apk
+*.aab
+*.keystore
+*.jks
+*.xlsx
+*.xls
+*.csv
+*.db
+*.sqlite
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
