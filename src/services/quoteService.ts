@@ -23,6 +23,8 @@ export interface SingleSymbolQuoteLookup {
   price: number;
   sourceLabel: string;
   instrumentType: string;
+  marketTag: string;
+  recommended: boolean;
 }
 
 export interface LiveQuotesBatchResponse {
@@ -67,14 +69,64 @@ function normalizeSymbolInput(rawSymbol: string): {
   return { explicitPrefix: null, core: raw };
 }
 
+export function resolveQuoteMarketTag(key: string): string {
+  const lower = key.trim().toLowerCase();
+  if (lower.startsWith('sh')) return '上交所 SH';
+  if (lower.startsWith('sz')) return '深交所 SZ';
+  if (lower.startsWith('bj')) return '北交所 BJ';
+  if (lower.startsWith('jj')) return '公募净值 JJ';
+  if (lower.startsWith('hk')) return '港交所 HK';
+  if (lower.startsWith('us')) return '美股 US';
+  return lower.toUpperCase();
+}
+
+export function isQuoteKeyConsistentWithSymbol(
+  quoteKey: string | undefined | null,
+  symbol: string,
+  market: MarketCode
+): boolean {
+  const k = (quoteKey ?? '').trim();
+  if (!k) return false;
+  const { core } = normalizeSymbolInput(symbol);
+  if (!core) return false;
+
+  if (market === 'HK') {
+    const cleaned = core.replace(/^HK/i, '').replace(/\.HK$/i, '');
+    const digits = cleaned.replace(/\D/g, '');
+    return Boolean(digits) && k.toLowerCase() === `hk${digits.padStart(5, '0')}`;
+  }
+
+  if (market === 'US') {
+    const cleaned = core.replace(/^US/i, '').replace(/\.US$/i, '');
+    return Boolean(cleaned) && k.toLowerCase() === `us${cleaned.toLowerCase()}`;
+  }
+
+  const digits = core.replace(/\D/g, '');
+  if (digits.length !== 6) return false;
+  return new RegExp(`^(sh|sz|bj|jj)${digits}$`, 'i').test(k);
+}
+
 /**
  * Builds candidate Tencent query keys ordered by highest priority for stocks, A-share funds (ETF/LOF/off-exchange), and bonds.
+ * When a pinned quoteKey is present and consistent with the symbol, strictly prioritizes that chosen source.
  */
 export function buildTencentQueryCandidates(input: {
   assetClass: AssetClass;
   market: MarketCode;
   symbol: string;
+  quoteKey?: string;
 }): string[] {
+  if (
+    input.quoteKey &&
+    isQuoteKeyConsistentWithSymbol(input.quoteKey, input.symbol, input.market)
+  ) {
+    const trimmedKey = input.quoteKey.trim();
+    if (trimmedKey.toLowerCase().startsWith('us')) {
+      return [`us${trimmedKey.slice(2).toUpperCase()}`];
+    }
+    return [trimmedKey.toLowerCase()];
+  }
+
   const { explicitPrefix, core } = normalizeSymbolInput(input.symbol);
   if (!core) return [];
 
@@ -160,10 +212,42 @@ export function buildTencentQueryCandidates(input: {
 }
 
 /**
+ * Builds an exhaustive ordered candidate list for interactive source discovery,
+ * allowing users to see and choose among all matching sources when the same code exists across SH/SZ/BJ/JJ.
+ */
+export function buildTencentLookupCandidates(input: {
+  assetClass: AssetClass;
+  market: MarketCode;
+  symbol: string;
+}): string[] {
+  const primary = buildTencentQueryCandidates({
+    assetClass: input.assetClass,
+    market: input.market,
+    symbol: input.symbol,
+  });
+  if (input.market !== 'CN') return primary;
+
+  const { core } = normalizeSymbolInput(input.symbol);
+  const digits = core.replace(/\D/g, '');
+  if (digits.length !== 6) return primary;
+
+  const result = [...primary];
+  for (const prefix of ['sh', 'sz', 'bj', 'jj'] as const) {
+    const key = `${prefix}${digits}`;
+    if (!result.includes(key)) {
+      result.push(key);
+    }
+  }
+  return result;
+}
+
+/**
  * Returns the primary Tencent Finance query key for an asset (backward-compatible helper).
  */
 export function buildTencentQueryKey(
-  asset: Pick<InvestmentAsset, 'assetClass' | 'market' | 'symbol'>
+  asset: Pick<InvestmentAsset, 'assetClass' | 'market' | 'symbol'> & {
+    quoteKey?: string;
+  }
 ): string | null {
   const candidates = buildTencentQueryCandidates(asset);
   return candidates.length > 0 ? candidates[0] : null;
@@ -187,6 +271,7 @@ export function resolveQuoteSourceLabel(
         ? '北交所'
         : '';
 
+  if (instrumentType === 'ZS') return `${exch}指数实时行情`;
   if (instrumentType === 'ZQ-KZZ') return `${exch}可转债实时行情`;
   if (instrumentType === 'ZQ-GZ') return `${exch}国债实时行情`;
   if (instrumentType === 'ZQ-NHG') return `${exch}国债逆回购行情`;
@@ -196,6 +281,10 @@ export function resolveQuoteSourceLabel(
     if (assetClass === 'BOND') return `${exch}债券${instrumentType}实时行情`;
     if (assetClass === 'FUND') return `${exch}A股基金(${instrumentType})实时行情`;
     return `${exch}${instrumentType}实时行情`;
+  }
+
+  if (instrumentType.startsWith('GP')) {
+    return `${exch}A股实时行情`;
   }
 
   if (key.startsWith('hk')) {
@@ -446,6 +535,59 @@ async function httpGetJson<T>(
 }
 
 /**
+ * Interactive multi-source lookup: queries all plausible sources for a symbol (e.g., SH/SZ/BJ/JJ for 6-digit CN codes)
+ * and returns every valid match ordered by relevance so the user can choose the exact source on duplicate codes.
+ */
+export async function lookupSymbolLiveQuoteCandidates(input: {
+  assetClass: AssetClass;
+  market: MarketCode;
+  symbol: string;
+}): Promise<SingleSymbolQuoteLookup[]> {
+  const candidates = buildTencentLookupCandidates(input);
+  if (candidates.length === 0) return [];
+
+  const { explicitPrefix } = normalizeSymbolInput(input.symbol);
+  const rawText = await httpGetText(
+    `https://qt.gtimg.cn/q=${candidates.join(',')}`,
+    `/api-quote/tencent/q=${candidates.join(',')}`,
+    'gbk'
+  );
+  const parsedMap = parseTencentQuotesDetailed(rawText);
+
+  const recommendedList: SingleSymbolQuoteLookup[] = [];
+  const otherList: SingleSymbolQuoteLookup[] = [];
+
+  for (const cand of candidates) {
+    const item = parsedMap.get(cand);
+    if (!item || item.price <= 0) continue;
+    const isRecommended = explicitPrefix
+      ? cand.startsWith(explicitPrefix)
+      : isCandidateAcceptableForClass(item, input.assetClass, false);
+    const entry: SingleSymbolQuoteLookup = {
+      matchedKey: cand,
+      symbol: item.code || input.symbol.trim().toUpperCase(),
+      name: item.name,
+      price: item.price,
+      sourceLabel: resolveQuoteSourceLabel(
+        cand,
+        item.instrumentType,
+        input.assetClass
+      ),
+      instrumentType: item.instrumentType,
+      marketTag: resolveQuoteMarketTag(cand),
+      recommended: isRecommended,
+    };
+    if (isRecommended) {
+      recommendedList.push(entry);
+    } else {
+      otherList.push(entry);
+    }
+  }
+
+  return [...recommendedList, ...otherList];
+}
+
+/**
  * Interactive real-time lookup when user enters a Bond, A-share Fund, or Stock code in the form.
  */
 export async function lookupSingleSymbolLiveQuote(input: {
@@ -481,6 +623,8 @@ export async function lookupSingleSymbolLiveQuote(input: {
         input.assetClass
       ),
       instrumentType: item.instrumentType,
+      marketTag: resolveQuoteMarketTag(cand),
+      recommended: true,
     };
   }
   return null;
@@ -546,10 +690,15 @@ export async function fetchLivePortfolioQuotes(
       continue;
     }
     const { explicitPrefix } = normalizeSymbolInput(asset.symbol);
+    const hasPinnedKey = isQuoteKeyConsistentWithSymbol(
+      asset.quoteKey,
+      asset.symbol,
+      asset.market
+    );
     assetCandidates.set(asset.id, {
       asset,
       candidates,
-      hasExplicit: Boolean(explicitPrefix),
+      hasExplicit: Boolean(explicitPrefix) || hasPinnedKey,
     });
     for (const k of candidates) allKeysSet.add(k);
   }

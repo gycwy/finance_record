@@ -34,6 +34,7 @@ function mapAssetRow(row: Record<string, unknown>): InvestmentAsset {
         ? Number(row.target_cap_cny)
         : null,
     strategyNote: String(row.strategy_note ?? ''),
+    quoteKey: String(row.quote_key ?? ''),
     quoteSource: String(row.quote_source ?? ''),
     priceUpdatedAt: String(row.price_updated_at),
     sortOrder: Number(row.sort_order ?? 0),
@@ -102,6 +103,7 @@ export interface CreateAssetInput {
   currentPrice: number;
   targetCapCny?: number | null;
   strategyNote?: string;
+  quoteKey?: string;
   quoteSource?: string;
 }
 
@@ -123,8 +125,8 @@ export async function createInvestmentAsset(
   await db.run(
     `INSERT INTO investment_assets
      (id, asset_class, symbol, name, market, currency, quantity, avg_cost_price,
-      extra_fee_total, current_price, target_cap_cny, strategy_note, quote_source, price_updated_at, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      extra_fee_total, current_price, target_cap_cny, strategy_note, quote_key, quote_source, price_updated_at, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     [
       id,
       input.assetClass,
@@ -138,6 +140,7 @@ export async function createInvestmentAsset(
       roundTo(input.currentPrice, 4),
       input.targetCapCny && input.targetCapCny > 0 ? roundTo(input.targetCapCny, 2) : null,
       input.strategyNote?.trim() ?? '',
+      input.quoteKey?.trim() ?? '',
       input.quoteSource?.trim() ?? '',
       today,
     ]
@@ -174,6 +177,7 @@ export async function createInvestmentAsset(
     targetCapCny:
       input.targetCapCny && input.targetCapCny > 0 ? roundTo(input.targetCapCny, 2) : null,
     strategyNote: input.strategyNote?.trim() ?? '',
+    quoteKey: input.quoteKey?.trim() ?? '',
     quoteSource: input.quoteSource?.trim() ?? '',
     priceUpdatedAt: today,
     sortOrder: 0,
@@ -216,6 +220,10 @@ export async function updateAssetSnapshot(
       patch.strategyNote !== undefined
         ? patch.strategyNote.trim()
         : existing.strategyNote,
+    quoteKey:
+      patch.quoteKey !== undefined
+        ? patch.quoteKey.trim()
+        : existing.quoteKey,
     quoteSource:
       patch.quoteSource !== undefined
         ? patch.quoteSource.trim()
@@ -226,7 +234,7 @@ export async function updateAssetSnapshot(
   await db.run(
     `UPDATE investment_assets
      SET name = ?, symbol = ?, quantity = ?, avg_cost_price = ?, extra_fee_total = ?,
-         current_price = ?, target_cap_cny = ?, strategy_note = ?, quote_source = ?, price_updated_at = ?
+         current_price = ?, target_cap_cny = ?, strategy_note = ?, quote_key = ?, quote_source = ?, price_updated_at = ?
      WHERE id = ?`,
     [
       next.name,
@@ -237,6 +245,7 @@ export async function updateAssetSnapshot(
       next.currentPrice,
       next.targetCapCny,
       next.strategyNote,
+      next.quoteKey,
       next.quoteSource,
       next.priceUpdatedAt,
       id,
@@ -375,15 +384,16 @@ export async function refreshPortfolioLivePrices(): Promise<RefreshQuotesOutcome
       Boolean(q.name) &&
       !containsGarbledChars(q.name);
 
+    const nextQuoteKey = q.matchedKey || existing?.quoteKey || '';
     if (shouldRepairGarbledName) {
       statements.push({
-        sql: `UPDATE investment_assets SET name = ?, current_price = ?, quote_source = ?, price_updated_at = ? WHERE id = ?`,
-        params: [q.name, q.price, q.sourceLabel, today, q.assetId],
+        sql: `UPDATE investment_assets SET name = ?, current_price = ?, quote_key = ?, quote_source = ?, price_updated_at = ? WHERE id = ?`,
+        params: [q.name, q.price, nextQuoteKey, q.sourceLabel, today, q.assetId],
       });
     } else {
       statements.push({
-        sql: `UPDATE investment_assets SET current_price = ?, quote_source = ?, price_updated_at = ? WHERE id = ?`,
-        params: [q.price, q.sourceLabel, today, q.assetId],
+        sql: `UPDATE investment_assets SET current_price = ?, quote_key = ?, quote_source = ?, price_updated_at = ? WHERE id = ?`,
+        params: [q.price, nextQuoteKey, q.sourceLabel, today, q.assetId],
       });
     }
     updatedCount += 1;

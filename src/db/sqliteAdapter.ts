@@ -190,7 +190,7 @@ async function bootstrapDefaults(engine: SqliteEngine): Promise<void> {
     await engine.run(sql);
   }
 
-  // Safe v1.0.1 -> v1.0.2 column migration for existing SQLite databases
+  // Safe column migrations for existing SQLite databases (v1.0.1 -> v1.0.4)
   try {
     const assetCols = await engine.query<{ name?: string }>(
       `PRAGMA table_info(investment_assets)`
@@ -200,8 +200,35 @@ async function bootstrapDefaults(engine: SqliteEngine): Promise<void> {
         `ALTER TABLE investment_assets ADD COLUMN quote_source TEXT NOT NULL DEFAULT ''`
       );
     }
+    if (!assetCols.some((c) => c.name === 'quote_key')) {
+      await engine.run(
+        `ALTER TABLE investment_assets ADD COLUMN quote_key TEXT NOT NULL DEFAULT ''`
+      );
+    }
   } catch {
-    // Column already exists
+    // Columns already exist
+  }
+
+  try {
+    const txCols = await engine.query<{ name?: string }>(
+      `PRAGMA table_info(transactions)`
+    );
+    const txAdditions: [string, string][] = [
+      ['refunded_amount_minor', 'INTEGER NOT NULL DEFAULT 0'],
+      ['refunded_cny_minor', 'INTEGER NOT NULL DEFAULT 0'],
+      ['refund_details_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['import_source', "TEXT NOT NULL DEFAULT ''"],
+      ['external_order_id', "TEXT NOT NULL DEFAULT ''"],
+      ['merchant_order_id', "TEXT NOT NULL DEFAULT ''"],
+      ['counterparty', "TEXT NOT NULL DEFAULT ''"],
+    ];
+    for (const [col, def] of txAdditions) {
+      if (!txCols.some((c) => c.name === col)) {
+        await engine.run(`ALTER TABLE transactions ADD COLUMN ${col} ${def}`);
+      }
+    }
+  } catch {
+    // Columns already exist
   }
 
   const now = getTodayIso();

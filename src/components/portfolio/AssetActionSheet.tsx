@@ -17,7 +17,9 @@ import {
 } from '../../services/portfolioService';
 import {
   containsGarbledChars,
-  lookupSingleSymbolLiveQuote,
+  isQuoteKeyConsistentWithSymbol,
+  lookupSymbolLiveQuoteCandidates,
+  type SingleSymbolQuoteLookup,
 } from '../../services/quoteService';
 import type {
   AssetClass,
@@ -62,8 +64,13 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
   const [extraFee, setExtraFee] = useState<string>('0');
   const [targetCap, setTargetCap] = useState<string>('');
   const [strategyNote, setStrategyNote] = useState<string>('');
+  const [quoteKey, setQuoteKey] = useState<string>('');
   const [quoteSource, setQuoteSource] = useState<string>('');
   const [detectedQuoteName, setDetectedQuoteName] = useState<string>('');
+  const [detectedQuotePrice, setDetectedQuotePrice] = useState<string>('');
+  const [lookupCandidates, setLookupCandidates] = useState<
+    SingleSymbolQuoteLookup[]
+  >([]);
   const [lookingUpCode, setLookingUpCode] = useState<boolean>(false);
   const [lookupHint, setLookupHint] = useState<string>('');
 
@@ -81,6 +88,8 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
     setAssetClass(next);
     setLookupHint('');
     setDetectedQuoteName('');
+    setDetectedQuotePrice('');
+    setLookupCandidates([]);
     if (isCashAsset(next)) {
       setMarket('CASH');
       if (!preserveExisting) {
@@ -89,6 +98,7 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
         setAvgCostPrice('1');
         setCurrentPrice('1');
         setExtraFee('0');
+        setQuoteKey('');
         setQuoteSource('');
         setName('现金储备 / 货币基金');
       }
@@ -99,6 +109,7 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
         setSymbol(next === 'GOLD_PAPER' ? 'AU9999' : 'BAR');
         setCurrentPrice(String(defaultGoldPriceCny));
         setAvgCostPrice('');
+        setQuoteKey('');
         setQuoteSource(
           next === 'GOLD_PAPER' ? '上海金交所AU9999实时金价' : ''
         );
@@ -111,6 +122,7 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
         setSymbol('');
         setAvgCostPrice('');
         setCurrentPrice('');
+        setQuoteKey('');
         setQuoteSource('');
         setName('');
       }
@@ -121,6 +133,8 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
     if (!open) return;
     setLookupHint('');
     setDetectedQuoteName('');
+    setDetectedQuotePrice('');
+    setLookupCandidates([]);
     if (editingAsset) {
       setDetailTab('TRADE');
       setAssetClass(editingAsset.assetClass);
@@ -140,6 +154,7 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
         editingAsset.targetCapCny ? String(editingAsset.targetCapCny) : ''
       );
       setStrategyNote(editingAsset.strategyNote);
+      setQuoteKey(editingAsset.quoteKey ?? '');
       setQuoteSource(editingAsset.quoteSource ?? '');
 
       setTradeAction('BUY');
@@ -156,6 +171,7 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
       setExtraFee('0');
       setTargetCap('');
       setStrategyNote('');
+      setQuoteKey('');
       setQuoteSource('');
       setTrades([]);
       applyClassDefaults(defaultAssetClass, false);
@@ -170,6 +186,9 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
     setMarket(m);
     setCurrency(MARKET_META[m].defaultCurrency);
     setLookupHint('');
+    setLookupCandidates([]);
+    setQuoteKey('');
+    setQuoteSource('');
   };
 
   const isGold = isGoldAsset(assetClass);
@@ -222,44 +241,67 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
             ? '00700'
             : 'NVDA / AAPL';
 
+  const applyQuoteCandidate = (
+    res: SingleSymbolQuoteLookup,
+    forceReplaceName = false
+  ) => {
+    const previousDetected = detectedQuoteName;
+    const previousPrice = detectedQuotePrice;
+    const priceStr = String(res.price);
+
+    setQuoteKey(res.matchedKey);
+    setQuoteSource(res.sourceLabel);
+    setDetectedQuoteName(res.name);
+    setDetectedQuotePrice(priceStr);
+    setCurrentPrice(priceStr);
+    if (
+      !editingAsset &&
+      (!avgCostPrice.trim() ||
+        (previousPrice && avgCostPrice.trim() === previousPrice))
+    ) {
+      setAvgCostPrice(priceStr);
+    }
+    if (
+      res.name &&
+      (forceReplaceName ||
+        !name.trim() ||
+        containsGarbledChars(name) ||
+        (previousDetected && name.trim() === previousDetected))
+    ) {
+      setName(res.name);
+    }
+    setLookupHint(
+      `已选来源：${res.marketTag} · ${res.sourceLabel}${res.name ? ` · ${res.name}` : ''} · 最新价 ${formatMoney(res.price, currency, { decimals: 4 })}`
+    );
+  };
+
   const handleLookupLiveCode = async (silentIfInvalid = false) => {
     const trimmed = symbol.trim();
     if (!trimmed || isCash || isGold) return;
     setLookingUpCode(true);
     setLookupHint('');
     try {
-      const res = await lookupSingleSymbolLiveQuote({
+      const results = await lookupSymbolLiveQuoteCandidates({
         assetClass,
         market,
         symbol: trimmed,
       });
-      if (!res) {
+      setLookupCandidates(results);
+      if (results.length === 0) {
         if (!silentIfInvalid) {
           setLookupHint('未匹配到该代码的实时行情，可手动填写价格或检查市场/代码');
         }
         return;
       }
-      const previousDetected = detectedQuoteName;
-      setQuoteSource(res.sourceLabel);
-      setDetectedQuoteName(res.name);
-      setCurrentPrice(String(res.price));
-      if (!editingAsset && !avgCostPrice.trim()) {
-        setAvgCostPrice(String(res.price));
-      }
-      if (
-        res.name &&
-        (!name.trim() ||
-          containsGarbledChars(name) ||
-          (!editingAsset &&
-            previousDetected &&
-            name.trim() === previousDetected))
-      ) {
-        setName(res.name);
-      }
-      setLookupHint(
-        `实时来源：${res.sourceLabel}${res.name ? ` · ${res.name}` : ''} · 最新价 ${formatMoney(res.price, currency, { decimals: 4 })}`
-      );
+      const preferred =
+        (quoteKey
+          ? results.find(
+              (r) => r.matchedKey.toLowerCase() === quoteKey.toLowerCase()
+            )
+          : undefined) ?? results[0];
+      applyQuoteCandidate(preferred, false);
     } catch {
+      setLookupCandidates([]);
       if (!silentIfInvalid) {
         setLookupHint('网络暂不可用，可先手动录入价格，联网后一键刷新');
       }
@@ -319,6 +361,7 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
           extraFeeTotal: feeVal,
           targetCapCny: Number.isFinite(capVal) && capVal > 0 ? capVal : null,
           strategyNote,
+          quoteKey: isCash ? '' : quoteKey,
           quoteSource: isCash ? '' : quoteSource,
         });
         onSaved(isCash ? '已更新现金仓位' : '已更新持仓快照');
@@ -335,6 +378,7 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
           extraFeeTotal: feeVal,
           targetCapCny: Number.isFinite(capVal) && capVal > 0 ? capVal : null,
           strategyNote,
+          quoteKey: isCash ? '' : quoteKey,
           quoteSource: isCash ? '' : quoteSource,
         });
         onSaved(isCash ? `已添加现金仓位: ${name}` : `已添加持仓: ${name}`);
@@ -861,7 +905,19 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
                     <input
                       type="text"
                       value={symbol}
-                      onChange={(e) => setSymbol(e.target.value)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setSymbol(nextVal);
+                        setLookupCandidates([]);
+                        if (
+                          quoteKey &&
+                          !isQuoteKeyConsistentWithSymbol(quoteKey, nextVal, market)
+                        ) {
+                          setQuoteKey('');
+                          setQuoteSource('');
+                          setLookupHint('');
+                        }
+                      }}
                       onBlur={() => {
                         if (!isGold && symbol.trim().length >= 2) {
                           handleLookupLiveCode(true);
@@ -884,12 +940,92 @@ export const AssetActionSheet: React.FC<AssetActionSheetProps> = ({
                   )}
                 </div>
 
-                {(lookupHint || quoteSource) && (
+                {/* Multi-Source Picker when the same code matches multiple sources (e.g. SH/SZ/BJ/JJ) */}
+                {lookupCandidates.length > 1 && (
+                  <div className="rounded-2xl bg-amber-50/80 border border-amber-200 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <span className="text-[11px] font-bold text-amber-900">
+                        同代码识别到 {lookupCandidates.length} 个行情来源，请点选：
+                      </span>
+                      <span className="text-[10px] text-amber-700">
+                        保存后将锁定所选来源
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {lookupCandidates.map((cand) => {
+                        const selected =
+                          quoteKey.toLowerCase() === cand.matchedKey.toLowerCase();
+                        return (
+                          <button
+                            key={cand.matchedKey}
+                            type="button"
+                            onClick={() => applyQuoteCandidate(cand, true)}
+                            className={`w-full text-left px-2.5 py-2 rounded-xl border transition-colors flex items-center justify-between gap-2 ${
+                              selected
+                                ? 'bg-teal-700 border-teal-700 text-white shadow-xs'
+                                : 'bg-white border-amber-200/80 text-slate-900 hover:bg-amber-50'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                    selected
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {cand.marketTag}
+                                </span>
+                                <span className="text-xs font-bold truncate">
+                                  {cand.name || cand.symbol}
+                                </span>
+                                {cand.recommended && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                                      selected
+                                        ? 'bg-teal-500 text-white'
+                                        : 'bg-teal-50 text-teal-700'
+                                    }`}
+                                  >
+                                    推荐
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className={`text-[10px] mt-0.5 truncate ${
+                                  selected ? 'text-teal-100' : 'text-slate-500'
+                                }`}
+                              >
+                                {cand.sourceLabel} · {cand.matchedKey.toUpperCase()}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0 flex items-center gap-1.5">
+                              <span
+                                className={`text-xs font-bold tabular-nums ${
+                                  selected ? 'text-white' : 'text-slate-900'
+                                }`}
+                              >
+                                {formatMoney(cand.price, currency, { decimals: 4 })}
+                              </span>
+                              {selected && (
+                                <CheckCircle2 className="w-4 h-4 text-teal-200 shrink-0" />
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {lookupCandidates.length <= 1 && (lookupHint || quoteSource) && (
                   <div className="rounded-xl bg-teal-50/90 border border-teal-200/80 px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-teal-900">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Radio className="w-3.5 h-3.5 text-teal-700 shrink-0" />
                       <span className="truncate font-medium">
-                        {lookupHint || `实时行情来源：${quoteSource}`}
+                        {lookupHint ||
+                          `实时行情来源：${quoteSource}${quoteKey ? ` (${quoteKey.toUpperCase()})` : ''}`}
                       </span>
                     </div>
                     {detectedQuoteName &&

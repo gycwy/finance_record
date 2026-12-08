@@ -33,10 +33,13 @@ export async function getCategoryBreakdown(
     total_minor: number;
     cnt: number;
   }>(
-    `SELECT category_id, SUM(amount_cny_minor) AS total_minor, COUNT(*) AS cnt
+    `SELECT category_id,
+            SUM(CASE WHEN amount_cny_minor > refunded_cny_minor THEN amount_cny_minor - refunded_cny_minor ELSE 0 END) AS total_minor,
+            COUNT(*) AS cnt
      FROM transactions
      WHERE substr(tx_date, 1, 7) = ? AND tx_type = 'EXPENSE' AND in_budget = 1
      GROUP BY category_id
+     HAVING total_minor > 0
      ORDER BY total_minor DESC`,
     [yearMonth]
   );
@@ -65,9 +68,9 @@ export async function getMonthlyTrend(limit = 8): Promise<MonthlyTrendItem[]> {
   }>(
     `SELECT
        substr(tx_date, 1, 7) AS ym,
-       SUM(CASE WHEN tx_type = 'EXPENSE' AND in_budget = 1 THEN amount_cny_minor ELSE 0 END) AS daily_minor,
+       SUM(CASE WHEN tx_type = 'EXPENSE' AND in_budget = 1 THEN (CASE WHEN amount_cny_minor > refunded_cny_minor THEN amount_cny_minor - refunded_cny_minor ELSE 0 END) ELSE 0 END) AS daily_minor,
        SUM(CASE WHEN (tx_type = 'REFUND' AND in_budget = 1) OR (tx_type = 'INCOME' AND is_custodial = 0 AND in_budget = 1) THEN amount_cny_minor ELSE 0 END) AS refund_minor,
-       SUM(CASE WHEN tx_type = 'FIXED_LARGE' OR (tx_type = 'EXPENSE' AND in_budget = 0) THEN amount_cny_minor ELSE 0 END) AS fixed_minor
+       SUM(CASE WHEN tx_type = 'FIXED_LARGE' OR (tx_type = 'EXPENSE' AND in_budget = 0) THEN (CASE WHEN amount_cny_minor > refunded_cny_minor THEN amount_cny_minor - refunded_cny_minor ELSE 0 END) ELSE 0 END) AS fixed_minor
      FROM transactions
      GROUP BY ym
      ORDER BY ym DESC
@@ -94,10 +97,13 @@ export async function getChannelBreakdown(
     total_minor: number;
     cnt: number;
   }>(
-    `SELECT account_id, SUM(amount_cny_minor) AS total_minor, COUNT(*) AS cnt
+    `SELECT account_id,
+            SUM(CASE WHEN amount_cny_minor > refunded_cny_minor THEN amount_cny_minor - refunded_cny_minor ELSE 0 END) AS total_minor,
+            COUNT(*) AS cnt
      FROM transactions
      WHERE substr(tx_date, 1, 7) = ? AND tx_type IN ('EXPENSE', 'FIXED_LARGE')
      GROUP BY account_id
+     HAVING total_minor > 0
      ORDER BY total_minor DESC`,
     [yearMonth]
   );

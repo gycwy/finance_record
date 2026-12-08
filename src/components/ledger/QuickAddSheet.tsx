@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Delete, Trash2 } from 'lucide-react';
+import { Delete, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import {
   ACCOUNT_PRESETS,
   CURRENCY_META,
@@ -9,16 +9,19 @@ import {
   getCategoryById,
 } from '../../constants/presets';
 import {
+  addRefundToTransaction,
   createTransaction,
   deleteTransaction,
   getRateForCurrencyFromMonth,
   getSmartCategoryDefaults,
+  removeRefundFromTransaction,
   updateTransaction,
 } from '../../services/ledgerService';
 import type {
   CurrencyCode,
   MonthlyConfig,
   TransactionRecord,
+  TransactionRefundItem,
   TransactionType,
 } from '../../types/finance';
 import {
@@ -36,6 +39,7 @@ interface QuickAddSheetProps {
   editingTx: TransactionRecord | null;
   onClose: () => void;
   onSaved: (message: string) => void;
+  onRefundUpdated?: (message: string) => Promise<void>;
   onError: (message: string) => void;
 }
 
@@ -52,6 +56,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
   editingTx,
   onClose,
   onSaved,
+  onRefundUpdated,
   onError,
 }) => {
   const [txType, setTxType] = useState<TransactionType>('EXPENSE');
@@ -65,6 +70,11 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
   const [inBudget, setInBudget] = useState<boolean>(true);
   const [isCustodial, setIsCustodial] = useState<boolean>(false);
   const [note, setNote] = useState<string>('');
+  const [linkedRefunds, setLinkedRefunds] = useState<TransactionRefundItem[]>([]);
+  const [refundFormOpen, setRefundFormOpen] = useState<boolean>(false);
+  const [refundDate, setRefundDate] = useState<string>(getTodayIso());
+  const [refundAmountInput, setRefundAmountInput] = useState<string>('');
+  const [refundNoteInput, setRefundNoteInput] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
 
   const visibleCategories = useMemo(
@@ -79,6 +89,10 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    setRefundFormOpen(false);
+    setRefundDate(getTodayIso());
+    setRefundAmountInput('');
+    setRefundNoteInput('');
     if (editingTx) {
       // Legacy REFUND records open smoothly under the unified INCOME tab
       const normalizedType: TransactionType =
@@ -96,6 +110,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
       setInBudget(editingTx.inBudget);
       setIsCustodial(editingTx.isCustodial);
       setNote(editingTx.note);
+      setLinkedRefunds(editingTx.refunds ?? []);
     } else {
       setTxType('EXPENSE');
       setCategoryId('food');
@@ -106,6 +121,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
       setInBudget(true);
       setIsCustodial(false);
       setNote('');
+      setLinkedRefunds([]);
       getSmartCategoryDefaults('food').then((d) => {
         setCurrency(d.currency);
         setAccountId(d.accountId);
@@ -234,6 +250,61 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
       onClose();
     } catch (err) {
       onError(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const totalRefundedMinor = useMemo(
+    () => linkedRefunds.reduce((s, r) => s + r.amountMinor, 0),
+    [linkedRefunds]
+  );
+
+  const remainingRefundable = useMemo(() => {
+    const orig = evaluatedAmount;
+    const refunded = fromMinor(totalRefundedMinor);
+    return Math.max(0, Math.round((orig - refunded) * 100) / 100);
+  }, [evaluatedAmount, totalRefundedMinor]);
+
+  const handleAddLinkedRefund = async () => {
+    if (!editingTx) return;
+    const val = parseFloat(refundAmountInput);
+    if (!Number.isFinite(val) || val <= 0) {
+      onError('请输入大于 0 的退款金额');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const updated = await addRefundToTransaction(editingTx.id, {
+        refundDate,
+        amount: val,
+        note: refundNoteInput || '后续退款',
+      });
+      setLinkedRefunds(updated.refunds);
+      setRefundAmountInput('');
+      setRefundNoteInput('');
+      setRefundFormOpen(false);
+      if (onRefundUpdated) {
+        await onRefundUpdated('已将该笔后续退款关联记录至当前账单');
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '记录退款失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRemoveLinkedRefund = async (refundId: string) => {
+    if (!editingTx) return;
+    setSubmitting(true);
+    try {
+      const updated = await removeRefundFromTransaction(editingTx.id, refundId);
+      setLinkedRefunds(updated.refunds);
+      if (onRefundUpdated) {
+        await onRefundUpdated('已移除该条关联退款');
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '移除退款失败');
     } finally {
       setSubmitting(false);
     }
@@ -546,6 +617,133 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                 : `确认记账 (${formatMoney(cnyPreview, 'CNY')})`}
           </button>
         </div>
+
+        {/* Linked Subsequent Refunds Panel (Edit mode for Expenses & Fixed Large) */}
+        {editingTx && (txType === 'EXPENSE' || txType === 'FIXED_LARGE') && (
+          <div className="rounded-2xl bg-amber-50/75 border border-amber-200 p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
+                <span>同笔后续退款记录</span>
+                {linkedRefunds.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-200/70 text-amber-900 text-[10px] font-bold tabular-nums">
+                    已退 {formatMoney(fromMinor(totalRefundedMinor), currency)} · 实付{' '}
+                    {formatMoney(remainingRefundable, currency)}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRefundFormOpen((v) => !v);
+                  if (!refundAmountInput && remainingRefundable > 0) {
+                    setRefundAmountInput(String(remainingRefundable));
+                  }
+                }}
+                className="inline-flex items-center gap-0.5 px-2 py-1 rounded-lg bg-amber-700 text-white text-[11px] font-semibold hover:bg-amber-800 shrink-0"
+              >
+                <Plus className="w-3 h-3" />
+                <span>追加退款</span>
+              </button>
+            </div>
+
+            {linkedRefunds.length > 0 && (
+              <div className="space-y-1.5">
+                {linkedRefunds.map((rf) => (
+                  <div
+                    key={rf.id}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white border border-amber-200/70 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-800 tabular-nums">
+                        {rf.refundDate}
+                      </span>
+                      {rf.note && (
+                        <span className="text-slate-500 ml-1.5 truncate">
+                          · {rf.note}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-bold text-teal-700 tabular-nums">
+                        +{formatMoney(fromMinor(rf.amountMinor), currency)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        aria-label="删除该条退款"
+                        onClick={() => handleRemoveLinkedRefund(rf.id)}
+                        className="p-0.5 rounded text-slate-400 hover:text-red-600"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {refundFormOpen && (
+              <div className="rounded-xl bg-white border border-amber-200 p-2.5 space-y-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-slate-500 mb-0.5">
+                      退款金额 ({CURRENCY_META[currency].symbol})
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      inputMode="decimal"
+                      value={refundAmountInput}
+                      onChange={(e) => setRefundAmountInput(e.target.value)}
+                      placeholder={String(remainingRefundable)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-bold tabular-nums outline-none focus:border-teal-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-slate-500 mb-0.5">
+                      退款日期
+                    </label>
+                    <input
+                      type="date"
+                      value={refundDate}
+                      onChange={(e) => setRefundDate(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs outline-none focus:border-teal-600"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={refundNoteInput}
+                    onChange={(e) => setRefundNoteInput(e.target.value)}
+                    placeholder="退款说明 (如 退货部分退款 / 退差价)"
+                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs outline-none focus:border-teal-600"
+                  />
+                  {remainingRefundable > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRefundAmountInput(String(remainingRefundable))
+                      }
+                      className="px-2 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-medium hover:bg-slate-200 shrink-0"
+                    >
+                      全退
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={handleAddLinkedRefund}
+                    className="px-3 py-1.5 rounded-lg bg-teal-700 text-white text-[11px] font-semibold hover:bg-teal-800 shrink-0 disabled:opacity-50"
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {editingTx && (
           <button

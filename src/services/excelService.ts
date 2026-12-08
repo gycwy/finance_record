@@ -3,9 +3,15 @@ import { getDb } from '../db/sqliteAdapter';
 import type { CurrencyCode, ForeignCurrencyCode, TransactionType } from '../types/finance';
 import { generateId, getTodayIso, roundTo, toMinor } from '../utils/format';
 import { computeExchangeRate, resolveDefaultQuoteBase } from './fxService';
+import {
+  commitBillImport,
+  detectBillLayout,
+  parseWechatOrAlipayBill,
+  readBillTableRows,
+} from './billImportService';
 
 export interface ImportResultSummary {
-  workbookKind: 'LEDGER' | 'FX' | 'FUND' | 'UNKNOWN';
+  workbookKind: 'LEDGER' | 'FX' | 'FUND' | 'WECHAT' | 'ALIPAY' | 'UNKNOWN';
   importedTransactions: number;
   importedFxRecords: number;
   importedAssets: number;
@@ -88,9 +94,30 @@ function parseNumber(val: unknown): number | null {
 }
 
 /**
- * Parses and imports any of the user's existing Excel (.xlsx/.csv) workbooks completely offline.
+ * Parses and imports any of the user's existing Excel (.xlsx/.csv) workbooks or WeChat/Alipay bills completely offline.
  */
 export async function importExcelFile(file: File): Promise<ImportResultSummary> {
+  // Auto-detect WeChat Pay / Alipay CSV or XLSX bills first (handles GBK Alipay CSV & WeChat metadata headers)
+  try {
+    const billRows = await readBillTableRows(file);
+    const detectedBill = detectBillLayout(billRows);
+    if (detectedBill) {
+      const preview = await parseWechatOrAlipayBill(file);
+      const committed = await commitBillImport(preview);
+      return {
+        workbookKind: committed.platform,
+        importedTransactions:
+          committed.insertedCount + committed.attachedToExistingCount,
+        importedFxRecords: 0,
+        importedAssets: 0,
+        skippedRows: committed.skippedDuplicateCount + preview.summary.skippedCount,
+        details: committed.details,
+      };
+    }
+  } catch {
+    // Fall through to standard workbook parsing
+  }
+
   const buffer = await file.arrayBuffer();
   const workbook = XLSX.read(buffer, { type: 'array' });
   const db = await getDb();
@@ -527,8 +554,12 @@ export async function restoreFullBackupJson(jsonText: string): Promise<number> {
 
   for (const r of t.transactions ?? []) {
     statements.push({
-      sql: `INSERT INTO transactions (id, tx_date, tx_type, amount_minor, currency, fx_rate_used, amount_cny_minor, category_id, quick_tag, account_id, target_account_id, is_settled, in_budget, is_custodial, note, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO transactions
+            (id, tx_date, tx_type, amount_minor, currency, fx_rate_used, amount_cny_minor,
+             refunded_amount_minor, refunded_cny_minor, refund_details_json,
+             import_source, external_order_id, merchant_order_id, counterparty,
+             category_id, quick_tag, account_id, target_account_id, is_settled, in_budget, is_custodial, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
         String(r.id),
         String(r.tx_date),
@@ -537,6 +568,13 @@ export async function restoreFullBackupJson(jsonText: string): Promise<number> {
         String(r.currency),
         Number(r.fx_rate_used),
         Number(r.amount_cny_minor),
+        Number(r.refunded_amount_minor ?? 0),
+        Number(r.refunded_cny_minor ?? 0),
+        String(r.refund_details_json ?? '[]'),
+        String(r.import_source ?? ''),
+        String(r.external_order_id ?? ''),
+        String(r.merchant_order_id ?? ''),
+        String(r.counterparty ?? ''),
         String(r.category_id),
         String(r.quick_tag ?? ''),
         String(r.account_id),
@@ -577,8 +615,8 @@ export async function restoreFullBackupJson(jsonText: string): Promise<number> {
 
   for (const r of t.investment_assets ?? []) {
     statements.push({
-      sql: `INSERT INTO investment_assets (id, asset_class, symbol, name, market, currency, quantity, avg_cost_price, extra_fee_total, current_price, target_cap_cny, strategy_note, quote_source, price_updated_at, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO investment_assets (id, asset_class, symbol, name, market, currency, quantity, avg_cost_price, extra_fee_total, current_price, target_cap_cny, strategy_note, quote_key, quote_source, price_updated_at, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
         String(r.id),
         String(r.asset_class),
@@ -594,6 +632,7 @@ export async function restoreFullBackupJson(jsonText: string): Promise<number> {
           ? Number(r.target_cap_cny)
           : null,
         String(r.strategy_note ?? ''),
+        String(r.quote_key ?? ''),
         String(r.quote_source ?? ''),
         String(r.price_updated_at ?? getTodayIso()),
         Number(r.sort_order ?? 0),

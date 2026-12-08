@@ -15,6 +15,7 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  FileUp,
   Sparkles,
   Trash2,
   Upload,
@@ -40,6 +41,7 @@ import { formatMoney, formatMonthLabel, getTodayIso } from '../../utils/format';
 interface SettingsTabProps {
   yearMonth: string;
   settings: AppSettings;
+  onOpenBillImport: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'success' | 'error') => void;
 }
@@ -47,6 +49,7 @@ interface SettingsTabProps {
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   yearMonth,
   settings,
+  onOpenBillImport,
   onRefresh,
   onToast,
 }) => {
@@ -188,7 +191,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       <div className="pt-1">
         <h1 className="text-lg font-bold text-slate-900">统计与数据管理</h1>
         <p className="text-xs text-slate-500">
-          {formatMonthLabel(yearMonth)} 消费分析 · 本地 SQLite 离线优先 · v1.0.3
+          {formatMonthLabel(yearMonth)} 消费分析 · 本地 SQLite 离线优先 · v1.0.4
         </p>
       </div>
 
@@ -304,13 +307,17 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <span>离线表格导入与本地备份</span>
         </div>
         <p className="text-xs text-slate-500 leading-relaxed">
-          支持直接导入你现有的《degree留学费用.xlsx》、《个人汇率计算.xlsx》或《基金计算.xlsx》，解析过程完全在手机本地完成，不上传任何云端服务器。
+          支持一键离线导入官方「微信支付账单」「支付宝交易明细」（自动区分收入/支出并合并同笔后续退款），也支持导入《degree留学费用.xlsx》《个人汇率计算.xlsx》《基金计算.xlsx》，全部在本地完成不上传云端。
         </p>
 
         <input
           ref={excelInputRef}
           type="file"
-          accept=".xlsx,.xls,.csv"
+          accept={
+            Capacitor.isNativePlatform()
+              ? '*/*'
+              : '.xlsx,.xls,.csv,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          }
           onChange={handleExcelUpload}
           className="hidden"
         />
@@ -323,6 +330,16 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         />
 
         <div className="grid grid-cols-1 gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onOpenBillImport}
+            className="w-full py-3 px-4 rounded-2xl bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-teal-800 disabled:opacity-50"
+          >
+            <FileUp className="w-4 h-4 text-teal-100" />
+            <span>一键导入微信 / 支付宝账单 (.csv / .xlsx)</span>
+          </button>
+
           <button
             type="button"
             disabled={busy}

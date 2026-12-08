@@ -4,12 +4,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  CornerDownRight,
+  FileUp,
   Home,
   Search,
   SlidersHorizontal,
 } from 'lucide-react';
 import { getAccountById, getCategoryById } from '../../constants/presets';
 import {
+  getTransactionNetAmountMinor,
+  getTransactionNetCnyMinor,
   toggleTransactionSettled,
   updateMonthlyConfig,
 } from '../../services/ledgerService';
@@ -37,11 +41,12 @@ interface LedgerTabProps {
   transactions: TransactionRecord[];
   onChangeMonth: (ym: string) => void;
   onEditTransaction: (tx: TransactionRecord) => void;
+  onOpenBillImport: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'success' | 'error') => void;
 }
 
-type FilterMode = 'ALL' | 'DAILY' | 'FIXED' | 'UNSETTLED' | 'INCOME';
+type FilterMode = 'ALL' | 'DAILY' | 'INCOME' | 'REFUNDED' | 'FIXED' | 'UNSETTLED';
 
 export const LedgerTab: React.FC<LedgerTabProps> = ({
   yearMonth,
@@ -50,6 +55,7 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
   transactions,
   onChangeMonth,
   onEditTransaction,
+  onOpenBillImport,
   onRefresh,
   onToast,
 }) => {
@@ -115,11 +121,7 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
     const q = searchQuery.trim().toLowerCase();
     return transactions.filter((tx) => {
       if (filterMode === 'DAILY') {
-        const isDailyExpense = tx.txType === 'EXPENSE' && tx.inBudget;
-        const isDeductIncome =
-          (tx.txType === 'REFUND' && tx.inBudget) ||
-          (tx.txType === 'INCOME' && !tx.isCustodial && tx.inBudget);
-        if (!isDailyExpense && !isDeductIncome) {
+        if (!(tx.txType === 'EXPENSE' && tx.inBudget)) {
           return false;
         }
       } else if (filterMode === 'FIXED') {
@@ -127,17 +129,27 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
           return false;
         }
       } else if (filterMode === 'UNSETTLED') {
-        if (tx.isSettled) return false;
+        if (tx.isSettled || getTransactionNetCnyMinor(tx) === 0) return false;
       } else if (filterMode === 'INCOME') {
         if (tx.txType !== 'INCOME' && tx.txType !== 'REFUND') return false;
+      } else if (filterMode === 'REFUNDED') {
+        if (tx.refundedAmountMinor <= 0 && tx.txType !== 'REFUND') return false;
       }
 
       if (!q) return true;
       const cat = getCategoryById(tx.categoryId);
       const acc = getAccountById(tx.accountId);
+      const sourceText =
+        tx.importSource === 'WECHAT'
+          ? '微信账单'
+          : tx.importSource === 'ALIPAY'
+            ? '支付宝账单'
+            : '';
       return (
         tx.quickTag.toLowerCase().includes(q) ||
         tx.note.toLowerCase().includes(q) ||
+        tx.counterparty.toLowerCase().includes(q) ||
+        sourceText.includes(q) ||
         cat.name.toLowerCase().includes(q) ||
         acc.name.toLowerCase().includes(q)
       );
@@ -150,7 +162,7 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
       const existing = groups.get(tx.txDate) ?? { items: [], dailyCny: 0 };
       existing.items.push(tx);
       if (tx.txType === 'EXPENSE' && tx.inBudget) {
-        existing.dailyCny += fromMinor(tx.amountCnyMinor);
+        existing.dailyCny += fromMinor(getTransactionNetCnyMinor(tx));
       } else if (
         (tx.txType === 'REFUND' && tx.inBudget) ||
         (tx.txType === 'INCOME' && !tx.isCustodial && tx.inBudget)
@@ -204,14 +216,24 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={openBudgetModal}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5 text-teal-700" />
-          <span>预算与汇率</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenBillImport}
+            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 active:bg-teal-900"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            <span>导入账单</span>
+          </button>
+          <button
+            type="button"
+            onClick={openBudgetModal}
+            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-teal-700" />
+            <span>预算</span>
+          </button>
+        </div>
       </div>
 
       {/* Hero Card: Daily Living Spend & Dynamic Daily Allowance */}
@@ -224,10 +246,22 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
             <div className="text-3xl font-bold tracking-tight tabular-nums mt-1">
               {formatMoney(summary.netDailySpentCny, 'CNY')}
             </div>
-            {summary.incomeDeductedCny > 0 && (
+            {(summary.incomeDeductedCny > 0 || summary.linkedRefundCny > 0) && (
               <div className="text-[11px] text-slate-400 tabular-nums mt-1">
-                支出 {formatMoney(summary.spentInBudgetCny, 'CNY')} - 收入抵扣{' '}
-                {formatMoney(summary.incomeDeductedCny, 'CNY')}
+                {summary.incomeDeductedCny > 0 && (
+                  <span>
+                    支出 {formatMoney(summary.spentInBudgetCny, 'CNY')} - 收入抵扣{' '}
+                    {formatMoney(summary.incomeDeductedCny, 'CNY')}
+                  </span>
+                )}
+                {summary.incomeDeductedCny > 0 && summary.linkedRefundCny > 0 && (
+                  <span> · </span>
+                )}
+                {summary.linkedRefundCny > 0 && (
+                  <span className="text-amber-300">
+                    同笔退款已扣减 {formatMoney(summary.linkedRefundCny, 'CNY')}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -365,10 +399,11 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
           {(
             [
               { id: 'ALL', label: '全部流水' },
-              { id: 'DAILY', label: '日常开支' },
+              { id: 'DAILY', label: '日常支出' },
+              { id: 'INCOME', label: '收入' },
+              { id: 'REFUNDED', label: '含退款' },
               { id: 'FIXED', label: '固定大额' },
               { id: 'UNSETTLED', label: '未入账' },
-              { id: 'INCOME', label: '收入' },
             ] as { id: FilterMode; label: string }[]
           ).map((f) => {
             const active = filterMode === f.id;
@@ -419,14 +454,18 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
                   const cat = getCategoryById(tx.categoryId);
                   const acc = getAccountById(tx.accountId);
                   const origAmt = fromMinor(tx.amountMinor);
-                  const cnyAmt = fromMinor(tx.amountCnyMinor);
+                  const hasRefund = tx.refundedAmountMinor > 0;
+                  const netOrigAmt = fromMinor(getTransactionNetAmountMinor(tx));
+                  const netCnyAmt = fromMinor(getTransactionNetCnyMinor(tx));
                   const isOffset = tx.txType === 'REFUND' || tx.txType === 'INCOME';
                   const signPrefix =
                     tx.txType === 'TRANSFER'
                       ? ''
                       : isOffset
                         ? '+'
-                        : '-';
+                        : hasRefund && netOrigAmt === 0
+                          ? ''
+                          : '-';
 
                   return (
                     <div
@@ -439,80 +478,127 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
                           onEditTransaction(tx);
                         }
                       }}
-                      className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 active:bg-slate-100 cursor-pointer transition-colors"
+                      className="px-4 py-3 hover:bg-slate-50 active:bg-slate-100 cursor-pointer transition-colors"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                            tx.txType === 'FIXED_LARGE'
-                              ? 'bg-slate-900 text-white'
-                              : isOffset
-                                ? 'bg-teal-50 text-teal-700'
-                                : 'bg-slate-100 text-slate-700'
-                          }`}
-                        >
-                          <CategoryIcon iconName={cat.iconName} className="w-4 h-4" />
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                              tx.txType === 'FIXED_LARGE'
+                                ? 'bg-slate-900 text-white'
+                                : isOffset
+                                  ? 'bg-teal-50 text-teal-700'
+                                  : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            <CategoryIcon iconName={cat.iconName} className="w-4 h-4" />
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-sm font-semibold text-slate-900 truncate">
+                                {tx.quickTag || cat.name}
+                              </span>
+                              {tx.importSource === 'WECHAT' && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
+                                  微信
+                                </span>
+                              )}
+                              {tx.importSource === 'ALIPAY' && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-700 text-[10px] font-semibold shrink-0">
+                                  支付宝
+                                </span>
+                              )}
+                              {tx.txType === 'FIXED_LARGE' && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
+                                  固定大额
+                                </span>
+                              )}
+                              {hasRefund && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/70 text-[10px] font-semibold shrink-0 tabular-nums">
+                                  {netOrigAmt === 0
+                                    ? '已全额退款'
+                                    : `已退 ${formatMoney(fromMinor(tx.refundedAmountMinor), tx.currency)}`}
+                                </span>
+                              )}
+                              {tx.isCustodial && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 text-[10px] font-medium shrink-0">
+                                  代管
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5 truncate">
+                              <span>{acc.name}</span>
+                              {tx.note && (
+                                <>
+                                  <span>·</span>
+                                  <span className="truncate">{tx.note}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
                         </div>
 
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-sm font-semibold text-slate-900 truncate">
-                              {tx.quickTag || cat.name}
-                            </span>
-                            {tx.txType === 'FIXED_LARGE' && (
-                              <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
-                                固定大额
-                              </span>
-                            )}
-                            {tx.isCustodial && (
-                              <span className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 text-[10px] font-medium shrink-0">
-                                代管
-                              </span>
-                            )}
+                        <div className="text-right shrink-0 flex flex-col items-end">
+                          <div
+                            className={`text-sm font-bold tabular-nums ${
+                              isOffset
+                                ? 'text-teal-700'
+                                : tx.txType === 'TRANSFER' || (hasRefund && netOrigAmt === 0)
+                                  ? 'text-slate-400'
+                                  : 'text-slate-900'
+                            }`}
+                          >
+                            {signPrefix}
+                            {formatMoney(hasRefund ? netOrigAmt : origAmt, tx.currency)}
                           </div>
-                          <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5 truncate">
-                            <span>{acc.name}</span>
-                            {tx.note && (
-                              <>
-                                <span>·</span>
-                                <span className="truncate">{tx.note}</span>
-                              </>
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            {hasRefund && (
+                              <span className="text-[10px] text-slate-400 line-through tabular-nums">
+                                原 {formatMoney(origAmt, tx.currency)}
+                              </span>
+                            )}
+                            {tx.currency !== 'CNY' && (
+                              <span className="text-[11px] text-slate-400 tabular-nums">
+                                ≈{formatMoney(netCnyAmt, 'CNY')}
+                              </span>
+                            )}
+                            {!tx.isSettled && netOrigAmt > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => handleQuickToggleSettled(e, tx)}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-medium hover:bg-amber-100"
+                              >
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>待入账</span>
+                              </button>
                             )}
                           </div>
                         </div>
                       </div>
 
-                      <div className="text-right shrink-0 flex flex-col items-end">
-                        <div
-                          className={`text-sm font-bold tabular-nums ${
-                            isOffset
-                              ? 'text-teal-700'
-                              : tx.txType === 'TRANSFER'
-                                ? 'text-slate-500'
-                                : 'text-slate-900'
-                          }`}
-                        >
-                          {signPrefix}
-                          {formatMoney(origAmt, tx.currency)}
-                        </div>
-                        <div className="flex items-center gap-1.5 mt-0.5">
-                          {tx.currency !== 'CNY' && (
-                            <span className="text-[11px] text-slate-400 tabular-nums">
-                              ≈{formatMoney(cnyAmt, 'CNY')}
-                            </span>
-                          )}
-                          {!tx.isSettled && (
-                            <button
-                              type="button"
-                              onClick={(e) => handleQuickToggleSettled(e, tx)}
-                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-medium hover:bg-amber-100"
+                      {/* Linked Subsequent Refunds Recorded Together with Original Transaction */}
+                      {tx.refunds.length > 0 && (
+                        <div className="mt-2 ml-[52px] pl-2.5 border-l-2 border-amber-300/90 space-y-1">
+                          {tx.refunds.map((rf) => (
+                            <div
+                              key={rf.id}
+                              className="flex items-center justify-between gap-2 text-[11px] text-amber-900"
                             >
-                              <CheckCircle2 className="w-3 h-3" />
-                              <span>待入账</span>
-                            </button>
-                          )}
+                              <div className="flex items-center gap-1 min-w-0">
+                                <CornerDownRight className="w-3 h-3 text-amber-600 shrink-0" />
+                                <span className="truncate">
+                                  {rf.refundDate.slice(5)} 退款
+                                  {rf.note ? ` · ${rf.note}` : ''}
+                                </span>
+                              </div>
+                              <span className="font-semibold tabular-nums text-teal-700 shrink-0">
+                                +{formatMoney(fromMinor(rf.amountMinor), tx.currency)}
+                              </span>
+                            </div>
+                          ))}
                         </div>
-                      </div>
+                      )}
                     </div>
                   );
                 })}

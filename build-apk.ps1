@@ -19,7 +19,7 @@ Set-Location "$appDir\android"
 .\gradlew.bat assembleDebug --no-daemon
 
 $srcApk = "$appDir\android\app\build\outputs\apk\debug\app-debug.apk"
-$dstApk = "$workspaceDir\简账规划-v1.0.3.apk"
+$dstApk = "$workspaceDir\简账规划-v1.0.4.apk"
 Copy-Item -Force $srcApk $dstApk
 
 $fi = Get-Item $dstApk

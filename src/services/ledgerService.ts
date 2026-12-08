@@ -6,12 +6,14 @@ import {
 import { getDb } from '../db/sqliteAdapter';
 import type {
   AppSettings,
+  BillImportSource,
   CurrencyCode,
   ForeignCurrencyCode,
   MonthlyBudgetSummary,
   MonthlyConfig,
   PnLColorScheme,
   TransactionRecord,
+  TransactionRefundItem,
   TransactionType,
 } from '../types/finance';
 import {
@@ -23,7 +25,48 @@ import {
 } from '../utils/format';
 import { getEffectiveCnyRatesMap } from './fxService';
 
+export function parseRefundDetails(raw: unknown): TransactionRefundItem[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => ({
+        id: String(item.id ?? generateId('rfd')),
+        refundDate: String(item.refundDate ?? ''),
+        amountMinor: Number(item.amountMinor ?? 0),
+        amountCnyMinor: Number(item.amountCnyMinor ?? item.amountMinor ?? 0),
+        externalOrderId:
+          item.externalOrderId !== undefined && item.externalOrderId !== null
+            ? String(item.externalOrderId)
+            : undefined,
+        note: String(item.note ?? ''),
+        inferredFromStatus: Boolean(item.inferredFromStatus),
+        createdAt: String(item.createdAt ?? ''),
+      }))
+      .filter((item) => Number.isFinite(item.amountMinor) && item.amountMinor > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function getTransactionNetAmountMinor(
+  tx: Pick<TransactionRecord, 'amountMinor' | 'refundedAmountMinor'>
+): number {
+  return Math.max(0, tx.amountMinor - (tx.refundedAmountMinor || 0));
+}
+
+export function getTransactionNetCnyMinor(
+  tx: Pick<TransactionRecord, 'amountCnyMinor' | 'refundedCnyMinor'>
+): number {
+  return Math.max(0, tx.amountCnyMinor - (tx.refundedCnyMinor || 0));
+}
+
 function mapTxRow(row: Record<string, unknown>): TransactionRecord {
+  const refunds = parseRefundDetails(row.refund_details_json);
+  const refundedAmountMinor = Number(row.refunded_amount_minor ?? 0);
+  const refundedCnyMinor = Number(row.refunded_cny_minor ?? 0);
   return {
     id: String(row.id),
     txDate: String(row.tx_date),
@@ -32,6 +75,13 @@ function mapTxRow(row: Record<string, unknown>): TransactionRecord {
     currency: String(row.currency) as CurrencyCode,
     fxRateUsed: Number(row.fx_rate_used),
     amountCnyMinor: Number(row.amount_cny_minor),
+    refundedAmountMinor: Number.isFinite(refundedAmountMinor) ? refundedAmountMinor : 0,
+    refundedCnyMinor: Number.isFinite(refundedCnyMinor) ? refundedCnyMinor : 0,
+    refunds,
+    importSource: String(row.import_source ?? '') as BillImportSource,
+    externalOrderId: String(row.external_order_id ?? ''),
+    merchantOrderId: String(row.merchant_order_id ?? ''),
+    counterparty: String(row.counterparty ?? ''),
     categoryId: String(row.category_id),
     quickTag: String(row.quick_tag ?? ''),
     accountId: String(row.account_id),
@@ -228,6 +278,11 @@ export interface CreateTransactionInput {
   inBudget?: boolean;
   isCustodial?: boolean;
   note?: string;
+  refunds?: TransactionRefundItem[];
+  importSource?: BillImportSource;
+  externalOrderId?: string;
+  merchantOrderId?: string;
+  counterparty?: string;
 }
 
 export async function createTransaction(
@@ -247,6 +302,14 @@ export async function createTransaction(
 
   const amountMinor = toMinor(input.amount);
   const amountCnyMinor = toMinor(input.amount * rate);
+  const refunds = input.refunds ?? [];
+  const refundedAmountMinor = refunds.reduce((s, r) => s + r.amountMinor, 0);
+  const refundedCnyMinor = refunds.reduce((s, r) => s + r.amountCnyMinor, 0);
+  const importSource: BillImportSource = input.importSource ?? '';
+  const externalOrderId = input.externalOrderId?.trim() ?? '';
+  const merchantOrderId = input.merchantOrderId?.trim() ?? '';
+  const counterparty = input.counterparty?.trim() ?? '';
+
   const account = getAccountById(input.accountId);
   const isSettled =
     input.isSettled !== undefined ? input.isSettled : !account.isCredit;
@@ -264,8 +327,10 @@ export async function createTransaction(
   await db.run(
     `INSERT INTO transactions
      (id, tx_date, tx_type, amount_minor, currency, fx_rate_used, amount_cny_minor,
+      refunded_amount_minor, refunded_cny_minor, refund_details_json,
+      import_source, external_order_id, merchant_order_id, counterparty,
       category_id, quick_tag, account_id, target_account_id, is_settled, in_budget, is_custodial, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       input.txDate,
@@ -274,6 +339,13 @@ export async function createTransaction(
       input.currency,
       roundTo(rate, 4),
       amountCnyMinor,
+      refundedAmountMinor,
+      refundedCnyMinor,
+      JSON.stringify(refunds),
+      importSource,
+      externalOrderId,
+      merchantOrderId,
+      counterparty,
       input.categoryId,
       input.quickTag?.trim() ?? '',
       input.accountId,
@@ -294,6 +366,13 @@ export async function createTransaction(
     currency: input.currency,
     fxRateUsed: roundTo(rate, 4),
     amountCnyMinor,
+    refundedAmountMinor,
+    refundedCnyMinor,
+    refunds,
+    importSource,
+    externalOrderId,
+    merchantOrderId,
+    counterparty,
     categoryId: input.categoryId,
     quickTag: input.quickTag?.trim() ?? '',
     accountId: input.accountId,
@@ -326,10 +405,30 @@ export async function updateTransaction(
   const amountCnyMinor = toMinor(input.amount * rate);
   const db = await getDb();
 
+  // Keep existing linked refunds in sync with currency/rate if any exist
+  const existingRows = await db.query<Record<string, unknown>>(
+    `SELECT refund_details_json FROM transactions WHERE id = ?`,
+    [id]
+  );
+  const existingRefunds =
+    input.refunds !== undefined
+      ? input.refunds
+      : existingRows.length > 0
+        ? parseRefundDetails(existingRows[0].refund_details_json)
+        : [];
+
+  const syncedRefunds: TransactionRefundItem[] = existingRefunds.map((r) => ({
+    ...r,
+    amountCnyMinor: toMinor(fromMinor(r.amountMinor) * rate),
+  }));
+  const refundedAmountMinor = syncedRefunds.reduce((s, r) => s + r.amountMinor, 0);
+  const refundedCnyMinor = syncedRefunds.reduce((s, r) => s + r.amountCnyMinor, 0);
+
   await db.run(
     `UPDATE transactions
      SET tx_date = ?, tx_type = ?, amount_minor = ?, currency = ?, fx_rate_used = ?,
-         amount_cny_minor = ?, category_id = ?, quick_tag = ?, account_id = ?,
+         amount_cny_minor = ?, refunded_amount_minor = ?, refunded_cny_minor = ?,
+         refund_details_json = ?, category_id = ?, quick_tag = ?, account_id = ?,
          target_account_id = ?, is_settled = ?, in_budget = ?, is_custodial = ?, note = ?
      WHERE id = ?`,
     [
@@ -339,6 +438,9 @@ export async function updateTransaction(
       input.currency,
       roundTo(rate, 4),
       amountCnyMinor,
+      refundedAmountMinor,
+      refundedCnyMinor,
+      JSON.stringify(syncedRefunds),
       input.categoryId,
       input.quickTag?.trim() ?? '',
       input.accountId,
@@ -350,6 +452,93 @@ export async function updateTransaction(
       id,
     ]
   );
+}
+
+export async function addRefundToTransaction(
+  txId: string,
+  input: {
+    refundDate: string;
+    amount: number;
+    note?: string;
+    externalOrderId?: string;
+  }
+): Promise<TransactionRecord> {
+  if (!Number.isFinite(input.amount) || input.amount <= 0) {
+    throw new Error('退款金额必须大于 0');
+  }
+  const db = await getDb();
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT * FROM transactions WHERE id = ?`,
+    [txId]
+  );
+  if (rows.length === 0) {
+    throw new Error('原账单记录不存在');
+  }
+  const tx = mapTxRow(rows[0]);
+  const refundMinor = toMinor(input.amount);
+  const refundCnyMinor = toMinor(input.amount * (tx.fxRateUsed || 1));
+
+  const newItem: TransactionRefundItem = {
+    id: generateId('rfd'),
+    refundDate: input.refundDate,
+    amountMinor: refundMinor,
+    amountCnyMinor: refundCnyMinor,
+    externalOrderId: input.externalOrderId?.trim() || undefined,
+    note: input.note?.trim() ?? '',
+    createdAt: new Date().toISOString(),
+  };
+
+  const nextRefunds = [...tx.refunds, newItem].sort((a, b) =>
+    a.refundDate.localeCompare(b.refundDate)
+  );
+  const refundedAmountMinor = nextRefunds.reduce((s, r) => s + r.amountMinor, 0);
+  const refundedCnyMinor = nextRefunds.reduce((s, r) => s + r.amountCnyMinor, 0);
+
+  await db.run(
+    `UPDATE transactions
+     SET refunded_amount_minor = ?, refunded_cny_minor = ?, refund_details_json = ?
+     WHERE id = ?`,
+    [refundedAmountMinor, refundedCnyMinor, JSON.stringify(nextRefunds), txId]
+  );
+
+  return {
+    ...tx,
+    refundedAmountMinor,
+    refundedCnyMinor,
+    refunds: nextRefunds,
+  };
+}
+
+export async function removeRefundFromTransaction(
+  txId: string,
+  refundId: string
+): Promise<TransactionRecord> {
+  const db = await getDb();
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT * FROM transactions WHERE id = ?`,
+    [txId]
+  );
+  if (rows.length === 0) {
+    throw new Error('原账单记录不存在');
+  }
+  const tx = mapTxRow(rows[0]);
+  const nextRefunds = tx.refunds.filter((r) => r.id !== refundId);
+  const refundedAmountMinor = nextRefunds.reduce((s, r) => s + r.amountMinor, 0);
+  const refundedCnyMinor = nextRefunds.reduce((s, r) => s + r.amountCnyMinor, 0);
+
+  await db.run(
+    `UPDATE transactions
+     SET refunded_amount_minor = ?, refunded_cny_minor = ?, refund_details_json = ?
+     WHERE id = ?`,
+    [refundedAmountMinor, refundedCnyMinor, JSON.stringify(nextRefunds), txId]
+  );
+
+  return {
+    ...tx,
+    refundedAmountMinor,
+    refundedCnyMinor,
+    refunds: nextRefunds,
+  };
 }
 
 export async function toggleTransactionSettled(
@@ -427,6 +616,7 @@ export async function getMonthlyBudgetSummary(
   ]);
 
   let spentInBudgetMinor = 0;
+  let linkedRefundMinor = 0;
   let refundOffsetMinor = 0;
   let fixedLargeCnyMinor = 0;
   let incomePersonalMinor = 0;
@@ -441,24 +631,29 @@ export async function getMonthlyBudgetSummary(
 
   for (const tx of txs) {
     if (tx.txType === 'EXPENSE') {
+      const netCnyMinor = getTransactionNetCnyMinor(tx);
+      const effectiveRefundCny = Math.min(tx.amountCnyMinor, tx.refundedCnyMinor || 0);
       if (tx.inBudget) {
-        spentInBudgetMinor += tx.amountCnyMinor;
+        spentInBudgetMinor += netCnyMinor;
+        linkedRefundMinor += effectiveRefundCny;
       } else {
-        fixedLargeCnyMinor += tx.amountCnyMinor;
+        fixedLargeCnyMinor += netCnyMinor;
       }
-      if (!tx.isSettled) {
-        unsettledMinor += tx.amountCnyMinor;
+      if (!tx.isSettled && netCnyMinor > 0) {
+        unsettledMinor += netCnyMinor;
         unsettledCount += 1;
       }
     } else if (tx.txType === 'FIXED_LARGE') {
-      fixedLargeCnyMinor += tx.amountCnyMinor;
+      const netCnyMinor = getTransactionNetCnyMinor(tx);
+      const netOrigMinor = getTransactionNetAmountMinor(tx);
+      fixedLargeCnyMinor += netCnyMinor;
       if (tx.currency !== 'CNY') {
         fixedLargeForeign[tx.currency as ForeignCurrencyCode] += fromMinor(
-          tx.amountMinor
+          netOrigMinor
         );
       }
-      if (!tx.isSettled) {
-        unsettledMinor += tx.amountCnyMinor;
+      if (!tx.isSettled && netCnyMinor > 0) {
+        unsettledMinor += netCnyMinor;
         unsettledCount += 1;
       }
     } else if (tx.txType === 'REFUND') {
@@ -480,6 +675,7 @@ export async function getMonthlyBudgetSummary(
 
   const budgetTotalCny = fromMinor(config.budgetCnyMinor + config.carryoverMinor);
   const spentInBudgetCny = fromMinor(spentInBudgetMinor);
+  const linkedRefundCny = fromMinor(linkedRefundMinor);
   const refundOffsetCny = fromMinor(refundOffsetMinor);
   const netDailySpentCny = roundTo(spentInBudgetCny - refundOffsetCny, 2);
   const remainingCny = roundTo(budgetTotalCny - netDailySpentCny, 2);
@@ -491,6 +687,7 @@ export async function getMonthlyBudgetSummary(
     yearMonth,
     budgetTotalCny,
     spentInBudgetCny,
+    linkedRefundCny,
     refundOffsetCny,
     incomeDeductedCny: refundOffsetCny,
     netDailySpentCny,

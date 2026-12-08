@@ -7,6 +7,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { FxTab } from './components/fx/FxTab';
+import { BillImportSheet } from './components/ledger/BillImportSheet';
 import { LedgerTab } from './components/ledger/LedgerTab';
 import { QuickAddSheet } from './components/ledger/QuickAddSheet';
 import { PortfolioTab } from './components/portfolio/PortfolioTab';
@@ -79,6 +80,7 @@ export const App: React.FC = () => {
   const [dcaPlans, setDcaPlans] = useState<DcaPlan[]>([]);
 
   const [quickAddOpen, setQuickAddOpen] = useState<boolean>(false);
+  const [billImportOpen, setBillImportOpen] = useState<boolean>(false);
   const [editingTx, setEditingTx] = useState<TransactionRecord | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -223,6 +225,7 @@ export const App: React.FC = () => {
               transactions={transactions}
               onChangeMonth={setYearMonth}
               onEditTransaction={handleEditTx}
+              onOpenBillImport={() => setBillImportOpen(true)}
               onRefresh={refreshAll}
               onToast={showToast}
             />
@@ -254,6 +257,7 @@ export const App: React.FC = () => {
             <SettingsTab
               yearMonth={yearMonth}
               settings={settings}
+              onOpenBillImport={() => setBillImportOpen(true)}
               onRefresh={refreshAll}
               onToast={showToast}
             />
@@ -308,6 +312,24 @@ export const App: React.FC = () => {
           onSaved={async (msg) => {
             await refreshAll();
             showToast(msg);
+          }}
+          onRefundUpdated={async (msg) => {
+            await refreshAll();
+            showToast(msg);
+          }}
+          onError={(msg) => showToast(msg, 'error')}
+        />
+
+        <BillImportSheet
+          open={billImportOpen}
+          onClose={() => setBillImportOpen(false)}
+          onImported={async (result) => {
+            if (result.latestYearMonth && result.latestYearMonth !== yearMonth) {
+              setYearMonth(result.latestYearMonth);
+            } else {
+              await refreshAll();
+            }
+            showToast(result.details);
           }}
           onError={(msg) => showToast(msg, 'error')}
         />

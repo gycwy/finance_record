@@ -50,14 +50,34 @@ export interface AccountPreset {
   isPrepaid?: boolean;
 }
 
+export type BillImportSource = '' | 'WECHAT' | 'ALIPAY';
+
+export interface TransactionRefundItem {
+  id: string;
+  refundDate: string; // YYYY-MM-DD
+  amountMinor: number; // integer cents in parent tx currency
+  amountCnyMinor: number; // integer cents in CNY
+  externalOrderId?: string;
+  note: string;
+  inferredFromStatus?: boolean;
+  createdAt: string;
+}
+
 export interface TransactionRecord {
   id: string;
   txDate: string; // YYYY-MM-DD
   txType: TransactionType;
-  amountMinor: number; // integer cents (always >= 0)
+  amountMinor: number; // integer cents (always >= 0, original amount)
   currency: CurrencyCode;
   fxRateUsed: number; // 1 unit currency -> CNY
-  amountCnyMinor: number; // integer cents
+  amountCnyMinor: number; // integer cents (original amount in CNY)
+  refundedAmountMinor: number; // total refunded cents in tx currency
+  refundedCnyMinor: number; // total refunded cents in CNY
+  refunds: TransactionRefundItem[]; // subsequent refunds linked to this transaction
+  importSource: BillImportSource;
+  externalOrderId: string;
+  merchantOrderId: string;
+  counterparty: string;
   categoryId: string;
   quickTag: string;
   accountId: string;
@@ -82,8 +102,9 @@ export interface MonthlyConfig {
 export interface MonthlyBudgetSummary {
   yearMonth: string;
   budgetTotalCny: number;
-  spentInBudgetCny: number;
-  refundOffsetCny: number; // Deductible income that offsets monthly total spend
+  spentInBudgetCny: number; // Net daily expense after deducting same-transaction linked refunds
+  linkedRefundCny: number; // Total refunded on this month's in-budget expenses (already deducted from spentInBudgetCny)
+  refundOffsetCny: number; // Deductible income / standalone refunds that offset monthly total spend
   incomeDeductedCny: number; // Alias of refundOffsetCny for clarity
   netDailySpentCny: number; // spentInBudgetCny - incomeDeductedCny
   fixedLargeCny: number;
@@ -152,6 +173,7 @@ export interface InvestmentAsset {
   currentPrice: number; // latest unit price
   targetCapCny: number | null;
   strategyNote: string;
+  quoteKey: string; // pinned live quote source key e.g. sh510300 / jj161725 / sz000001
   quoteSource: string; // live quote source description e.g. 上交所可转债实时行情
   priceUpdatedAt: string;
   sortOrder: number;

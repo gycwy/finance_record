@@ -1122,7 +1122,12 @@ export const PortfolioTab: React.FC<PortfolioTabProps> = ({
                     {!cash && asset.quoteSource && (
                       <div className="inline-flex items-center gap-1 text-[10px] text-teal-700 font-medium mt-1">
                         <Radio className="w-2.5 h-2.5" />
-                        <span>{asset.quoteSource}</span>
+                        <span>
+                          {asset.quoteSource}
+                          {asset.quoteKey
+                            ? ` · ${asset.quoteKey.toUpperCase()}`
+                            : ''}
+                        </span>
                       </div>
                     )}
 
