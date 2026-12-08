@@ -115,7 +115,11 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
     const q = searchQuery.trim().toLowerCase();
     return transactions.filter((tx) => {
       if (filterMode === 'DAILY') {
-        if (!((tx.txType === 'EXPENSE' || tx.txType === 'REFUND') && tx.inBudget)) {
+        const isDailyExpense = tx.txType === 'EXPENSE' && tx.inBudget;
+        const isDeductIncome =
+          (tx.txType === 'REFUND' && tx.inBudget) ||
+          (tx.txType === 'INCOME' && !tx.isCustodial && tx.inBudget);
+        if (!isDailyExpense && !isDeductIncome) {
           return false;
         }
       } else if (filterMode === 'FIXED') {
@@ -125,7 +129,7 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
       } else if (filterMode === 'UNSETTLED') {
         if (tx.isSettled) return false;
       } else if (filterMode === 'INCOME') {
-        if (tx.txType !== 'INCOME') return false;
+        if (tx.txType !== 'INCOME' && tx.txType !== 'REFUND') return false;
       }
 
       if (!q) return true;
@@ -147,7 +151,10 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
       existing.items.push(tx);
       if (tx.txType === 'EXPENSE' && tx.inBudget) {
         existing.dailyCny += fromMinor(tx.amountCnyMinor);
-      } else if (tx.txType === 'REFUND' && tx.inBudget) {
+      } else if (
+        (tx.txType === 'REFUND' && tx.inBudget) ||
+        (tx.txType === 'INCOME' && !tx.isCustodial && tx.inBudget)
+      ) {
         existing.dailyCny -= fromMinor(tx.amountCnyMinor);
       }
       groups.set(tx.txDate, existing);
@@ -212,11 +219,17 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="text-xs font-medium text-slate-400">
-              本月日常净开支 (不含房租学费)
+              月计总支出 (已抵扣收入，不含房租学费)
             </div>
             <div className="text-3xl font-bold tracking-tight tabular-nums mt-1">
               {formatMoney(summary.netDailySpentCny, 'CNY')}
             </div>
+            {summary.incomeDeductedCny > 0 && (
+              <div className="text-[11px] text-slate-400 tabular-nums mt-1">
+                支出 {formatMoney(summary.spentInBudgetCny, 'CNY')} - 收入抵扣{' '}
+                {formatMoney(summary.incomeDeductedCny, 'CNY')}
+              </div>
+            )}
           </div>
           <div className="text-right">
             <div className="text-[11px] text-slate-400">当月结算汇率</div>
@@ -267,15 +280,15 @@ export const LedgerTab: React.FC<LedgerTabProps> = ({
             </div>
           </div>
           <div>
-            <div className="text-[11px] text-slate-400">冲销回血抵扣</div>
+            <div className="text-[11px] text-slate-400">收入 (抵扣支出)</div>
             <div className="text-sm font-semibold text-teal-300 tabular-nums mt-0.5">
-              -{formatMoney(summary.refundOffsetCny, 'CNY')}
+              -{formatMoney(summary.incomeDeductedCny, 'CNY')}
             </div>
           </div>
           <div>
-            <div className="text-[11px] text-slate-400">本月个人收入</div>
+            <div className="text-[11px] text-slate-400">本月总支出 (抵扣前)</div>
             <div className="text-sm font-semibold text-slate-100 tabular-nums mt-0.5">
-              {formatMoney(summary.incomePersonalCny, 'CNY')}
+              {formatMoney(summary.spentInBudgetCny, 'CNY')}
             </div>
           </div>
         </div>

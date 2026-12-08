@@ -190,6 +190,20 @@ async function bootstrapDefaults(engine: SqliteEngine): Promise<void> {
     await engine.run(sql);
   }
 
+  // Safe v1.0.1 -> v1.0.2 column migration for existing SQLite databases
+  try {
+    const assetCols = await engine.query<{ name?: string }>(
+      `PRAGMA table_info(investment_assets)`
+    );
+    if (!assetCols.some((c) => c.name === 'quote_source')) {
+      await engine.run(
+        `ALTER TABLE investment_assets ADD COLUMN quote_source TEXT NOT NULL DEFAULT ''`
+      );
+    }
+  } catch {
+    // Column already exists
+  }
+
   const now = getTodayIso();
   for (const code of FOREIGN_CURRENCIES) {
     await engine.run(
@@ -226,10 +240,16 @@ async function bootstrapDefaults(engine: SqliteEngine): Promise<void> {
     `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('portfolioTotalBudgetCny', '100000')`
   );
   await engine.run(
-    `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('stocksTargetPct', '70')`
+    `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('stocksTargetPct', '60')`
   );
   await engine.run(
-    `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('goldTargetPct', '30')`
+    `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('bondsTargetPct', '0')`
+  );
+  await engine.run(
+    `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('goldTargetPct', '20')`
+  );
+  await engine.run(
+    `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('cashTargetPct', '20')`
   );
 }
 

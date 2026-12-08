@@ -13,8 +13,10 @@ import { PortfolioTab } from './components/portfolio/PortfolioTab';
 import { SettingsTab } from './components/settings/SettingsTab';
 import { Toast, type ToastState } from './components/ui/Toast';
 import { getDb } from './db/sqliteAdapter';
+import { listDcaPlans, processDueDcaPlans } from './services/dcaService';
 import {
   getForeignHoldingPools,
+  getSavedLiveFxRates,
   listFxExchanges,
 } from './services/fxService';
 import {
@@ -26,9 +28,11 @@ import {
 import { getPortfolioSummary } from './services/portfolioService';
 import type {
   AppSettings,
+  DcaPlan,
   ForeignCurrencyCode,
   ForeignHoldingPool,
   FxExchangeRecord,
+  LiveFxSellingRate,
   MonthlyBudgetSummary,
   MonthlyConfig,
   PortfolioSummary,
@@ -49,8 +53,10 @@ export const App: React.FC = () => {
     defaultMonthlyBudgetCny: 4000,
     goldReferencePriceCny: 782,
     portfolioTotalBudgetCny: 100000,
-    stocksTargetPct: 70,
-    goldTargetPct: 30,
+    stocksTargetPct: 60,
+    bondsTargetPct: 0,
+    goldTargetPct: 20,
+    cashTargetPct: 20,
   });
   const [monthConfig, setMonthConfig] = useState<MonthlyConfig | null>(null);
   const [budgetSummary, setBudgetSummary] =
@@ -60,9 +66,17 @@ export const App: React.FC = () => {
     ForeignCurrencyCode,
     ForeignHoldingPool
   > | null>(null);
+  const [liveFxRates, setLiveFxRates] = useState<
+    Record<ForeignCurrencyCode, LiveFxSellingRate | null>
+  >({
+    SGD: null,
+    HKD: null,
+    USD: null,
+  });
   const [fxExchanges, setFxExchanges] = useState<FxExchangeRecord[]>([]);
   const [portfolioSummary, setPortfolioSummary] =
     useState<PortfolioSummary | null>(null);
+  const [dcaPlans, setDcaPlans] = useState<DcaPlan[]>([]);
 
   const [quickAddOpen, setQuickAddOpen] = useState<boolean>(false);
   const [editingTx, setEditingTx] = useState<TransactionRecord | null>(null);
@@ -82,30 +96,44 @@ export const App: React.FC = () => {
   }, [toast]);
 
   const refreshAll = useCallback(async () => {
-    const [appCfg, mCfg, mSum, txs, pools, exs, pSum] = await Promise.all([
-      getAppSettings(),
-      getOrCreateMonthlyConfig(yearMonth),
-      getMonthlyBudgetSummary(yearMonth),
-      listTransactionsByMonth(yearMonth),
-      getForeignHoldingPools(),
-      listFxExchanges(),
-      getPortfolioSummary(),
-    ]);
+    const [appCfg, mCfg, mSum, txs, pools, liveFx, exs, pSum, plans] =
+      await Promise.all([
+        getAppSettings(),
+        getOrCreateMonthlyConfig(yearMonth),
+        getMonthlyBudgetSummary(yearMonth),
+        listTransactionsByMonth(yearMonth),
+        getForeignHoldingPools(),
+        getSavedLiveFxRates(),
+        listFxExchanges(),
+        getPortfolioSummary(),
+        listDcaPlans(),
+      ]);
     setSettings(appCfg);
     setMonthConfig(mCfg);
     setBudgetSummary(mSum);
     setTransactions(txs);
     setFxPools(pools);
+    setLiveFxRates(liveFx);
     setFxExchanges(exs);
     setPortfolioSummary(pSum);
+    setDcaPlans(plans);
   }, [yearMonth]);
 
   useEffect(() => {
     let mounted = true;
     getDb()
-      .then(() => refreshAll())
-      .then(() => {
-        if (mounted) setReady(true);
+      .then(async () => {
+        const dcaOutcome = await processDueDcaPlans();
+        await refreshAll();
+        if (!mounted) return;
+        setReady(true);
+        if (dcaOutcome.executedCount > 0) {
+          showToast(
+            `交易日定投已自动扣款 ${dcaOutcome.executedCount} 笔 (${dcaOutcome.executedDetails.join('、')})`
+          );
+        } else if (dcaOutcome.insufficientWarnings.length > 0) {
+          showToast(`定投提示: ${dcaOutcome.insufficientWarnings[0]}`, 'error');
+        }
       })
       .catch((err) => {
         if (mounted) {
@@ -114,10 +142,29 @@ export const App: React.FC = () => {
           );
         }
       });
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        processDueDcaPlans()
+          .then((outcome) => {
+            if (outcome.executedCount > 0) {
+              refreshAll().then(() => {
+                showToast(
+                  `交易日定投已自动扣款 ${outcome.executedCount} 笔 (${outcome.executedDetails.join('、')})`
+                );
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       mounted = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [refreshAll]);
+  }, [refreshAll, showToast]);
 
   const handleOpenNewTx = () => {
     setEditingTx(null);
@@ -185,6 +232,7 @@ export const App: React.FC = () => {
             <FxTab
               yearMonth={yearMonth}
               pools={fxPools}
+              liveFxRates={liveFxRates}
               exchanges={fxExchanges}
               onRefresh={refreshAll}
               onToast={showToast}
@@ -194,6 +242,7 @@ export const App: React.FC = () => {
           {activeTab === 'PORTFOLIO' && (
             <PortfolioTab
               summary={portfolioSummary}
+              dcaPlans={dcaPlans}
               pnlColorScheme={settings.pnlColorScheme}
               goldReferencePriceCny={settings.goldReferencePriceCny}
               onRefresh={refreshAll}

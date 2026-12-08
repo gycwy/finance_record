@@ -5,6 +5,7 @@ import type {
   ForeignCurrencyCode,
   ForeignHoldingPool,
   FxExchangeRecord,
+  LiveFxSellingRate,
   OfflineCurrencyRate,
 } from '../types/finance';
 import {
@@ -14,6 +15,7 @@ import {
   roundTo,
   toMinor,
 } from '../utils/format';
+import { fetchLiveBankFxSellingRates } from './quoteService';
 
 const CURRENCY_RANK: Record<CurrencyCode, number> = {
   USD: 4,
@@ -372,4 +374,85 @@ export function convertFourCurrencies(
     HKD: roundTo(cnyAmount / (ratesToCny.HKD || DEFAULT_OFFLINE_RATES.HKD), 2),
     USD: roundTo(cnyAmount / (ratesToCny.USD || DEFAULT_OFFLINE_RATES.USD), 2),
   };
+}
+
+/**
+ * Loads cached real-time bank FX selling rates (售汇价) from local SQLite.
+ */
+export async function getSavedLiveFxRates(): Promise<
+  Record<ForeignCurrencyCode, LiveFxSellingRate | null>
+> {
+  const db = await getDb();
+  const rows = await db.query<{
+    currency: ForeignCurrencyCode;
+    selling_rate_cny: number;
+    buying_rate_cny: number;
+    source_bank: string;
+    published_at: string;
+    fetched_at: string;
+  }>(`SELECT * FROM live_fx_rates`);
+
+  const map: Record<ForeignCurrencyCode, LiveFxSellingRate | null> = {
+    SGD: null,
+    HKD: null,
+    USD: null,
+  };
+  for (const r of rows) {
+    if (r.currency in map) {
+      map[r.currency] = {
+        currency: r.currency,
+        sellingRateCny: Number(r.selling_rate_cny),
+        buyingRateCny: Number(r.buying_rate_cny ?? r.selling_rate_cny),
+        sourceBank: String(r.source_bank ?? ''),
+        publishedAt: String(r.published_at ?? ''),
+        fetchedAt: String(r.fetched_at ?? ''),
+      };
+    }
+  }
+  return map;
+}
+
+/**
+ * Fetches live bank FX selling rates (售汇价 / 现汇卖出价), persists them in SQLite,
+ * and syncs them into offline_currency_rates.manual_rate_cny so offline fallback stays fresh.
+ */
+export async function refreshLiveFxSellingRates(): Promise<
+  Record<ForeignCurrencyCode, LiveFxSellingRate>
+> {
+  const live = await fetchLiveBankFxSellingRates();
+  const db = await getDb();
+  const today = getTodayIso();
+
+  const statements: { sql: string; params: (string | number | null)[] }[] = [];
+  for (const code of FOREIGN_CURRENCIES) {
+    const item = live[code];
+    statements.push({
+      sql: `INSERT INTO live_fx_rates
+            (currency, selling_rate_cny, buying_rate_cny, source_bank, published_at, fetched_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(currency) DO UPDATE SET
+              selling_rate_cny = excluded.selling_rate_cny,
+              buying_rate_cny = excluded.buying_rate_cny,
+              source_bank = excluded.source_bank,
+              published_at = excluded.published_at,
+              fetched_at = excluded.fetched_at`,
+      params: [
+        code,
+        item.sellingRateCny,
+        item.buyingRateCny,
+        item.sourceBank,
+        item.publishedAt,
+        item.fetchedAt,
+      ],
+    });
+    statements.push({
+      sql: `UPDATE offline_currency_rates
+            SET manual_rate_cny = ?, updated_at = ?
+            WHERE currency = ?`,
+      params: [item.sellingRateCny, today, code],
+    });
+  }
+
+  await db.executeBatch(statements);
+  return live;
 }

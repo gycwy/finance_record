@@ -433,30 +433,39 @@ export async function exportFullBackupJson(): Promise<string> {
     monthly_configs,
     fx_exchanges,
     offline_currency_rates,
+    live_fx_rates,
     investment_assets,
     investment_trades,
+    dca_plans,
+    dca_executions,
     app_settings,
   ] = await Promise.all([
     db.query(`SELECT * FROM transactions`),
     db.query(`SELECT * FROM monthly_configs`),
     db.query(`SELECT * FROM fx_exchanges`),
     db.query(`SELECT * FROM offline_currency_rates`),
+    db.query(`SELECT * FROM live_fx_rates`),
     db.query(`SELECT * FROM investment_assets`),
     db.query(`SELECT * FROM investment_trades`),
+    db.query(`SELECT * FROM dca_plans`),
+    db.query(`SELECT * FROM dca_executions`),
     db.query(`SELECT * FROM app_settings`),
   ]);
 
   return JSON.stringify(
     {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       tables: {
         transactions,
         monthly_configs,
         fx_exchanges,
         offline_currency_rates,
+        live_fx_rates,
         investment_assets,
         investment_trades,
+        dca_plans,
+        dca_executions,
         app_settings,
       },
     },
@@ -478,6 +487,9 @@ export async function restoreFullBackupJson(jsonText: string): Promise<number> {
     { sql: `DELETE FROM monthly_configs` },
     { sql: `DELETE FROM fx_exchanges` },
     { sql: `DELETE FROM offline_currency_rates` },
+    { sql: `DELETE FROM live_fx_rates` },
+    { sql: `DELETE FROM dca_executions` },
+    { sql: `DELETE FROM dca_plans` },
     { sql: `DELETE FROM investment_trades` },
     { sql: `DELETE FROM investment_assets` },
   ];
@@ -565,8 +577,8 @@ export async function restoreFullBackupJson(jsonText: string): Promise<number> {
 
   for (const r of t.investment_assets ?? []) {
     statements.push({
-      sql: `INSERT INTO investment_assets (id, asset_class, symbol, name, market, currency, quantity, avg_cost_price, extra_fee_total, current_price, target_cap_cny, strategy_note, price_updated_at, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO investment_assets (id, asset_class, symbol, name, market, currency, quantity, avg_cost_price, extra_fee_total, current_price, target_cap_cny, strategy_note, quote_source, price_updated_at, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
         String(r.id),
         String(r.asset_class),
@@ -582,11 +594,71 @@ export async function restoreFullBackupJson(jsonText: string): Promise<number> {
           ? Number(r.target_cap_cny)
           : null,
         String(r.strategy_note ?? ''),
+        String(r.quote_source ?? ''),
         String(r.price_updated_at ?? getTodayIso()),
         Number(r.sort_order ?? 0),
       ],
     });
     restored++;
+  }
+
+  for (const r of t.live_fx_rates ?? []) {
+    statements.push({
+      sql: `INSERT INTO live_fx_rates (currency, selling_rate_cny, buying_rate_cny, source_bank, published_at, fetched_at)
+            VALUES (?, ?, ?, ?, ?, ?)`,
+      params: [
+        String(r.currency),
+        Number(r.selling_rate_cny),
+        Number(r.buying_rate_cny ?? r.selling_rate_cny),
+        String(r.source_bank ?? ''),
+        String(r.published_at ?? ''),
+        String(r.fetched_at ?? new Date().toISOString()),
+      ],
+    });
+  }
+
+  for (const r of t.dca_plans ?? []) {
+    statements.push({
+      sql: `INSERT INTO dca_plans (id, target_asset_id, cash_asset_id, amount_per_day, fee_per_trade, start_date, last_executed_date, enabled, total_executed_count, total_executed_amt, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        String(r.id),
+        String(r.target_asset_id),
+        String(r.cash_asset_id),
+        Number(r.amount_per_day),
+        Number(r.fee_per_trade ?? 0),
+        String(r.start_date),
+        r.last_executed_date !== null && r.last_executed_date !== undefined
+          ? String(r.last_executed_date)
+          : null,
+        Number(r.enabled ?? 1),
+        Number(r.total_executed_count ?? 0),
+        Number(r.total_executed_amt ?? 0),
+        String(r.note ?? ''),
+        String(r.created_at ?? new Date().toISOString()),
+      ],
+    });
+    restored++;
+  }
+
+  for (const r of t.dca_executions ?? []) {
+    statements.push({
+      sql: `INSERT INTO dca_executions (id, plan_id, trade_date, target_asset_id, cash_asset_id, deducted_cash_amount, invested_amount, fee, unit_price, purchased_quantity, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        String(r.id),
+        String(r.plan_id),
+        String(r.trade_date),
+        String(r.target_asset_id),
+        String(r.cash_asset_id),
+        Number(r.deducted_cash_amount),
+        Number(r.invested_amount),
+        Number(r.fee ?? 0),
+        Number(r.unit_price),
+        Number(r.purchased_quantity),
+        String(r.created_at ?? new Date().toISOString()),
+      ],
+    });
   }
 
   for (const r of t.investment_trades ?? []) {

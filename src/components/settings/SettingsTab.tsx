@@ -188,7 +188,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       <div className="pt-1">
         <h1 className="text-lg font-bold text-slate-900">统计与数据管理</h1>
         <p className="text-xs text-slate-500">
-          {formatMonthLabel(yearMonth)} 消费分析 · 纯离线本地 SQLite
+          {formatMonthLabel(yearMonth)} 消费分析 · 本地 SQLite 离线优先 · v1.0.3
         </p>
       </div>
 

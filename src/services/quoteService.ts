@@ -1,11 +1,28 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import type { InvestmentAsset } from '../types/finance';
+import type {
+  AssetClass,
+  ForeignCurrencyCode,
+  InvestmentAsset,
+  LiveFxSellingRate,
+  MarketCode,
+} from '../types/finance';
 import { roundTo } from '../utils/format';
 
 export interface LiveQuoteResult {
   assetId: string;
   price: number;
+  name: string;
   sourceLabel: string;
+  matchedKey: string;
+}
+
+export interface SingleSymbolQuoteLookup {
+  matchedKey: string;
+  symbol: string;
+  name: string;
+  price: number;
+  sourceLabel: string;
+  instrumentType: string;
 }
 
 export interface LiveQuotesBatchResponse {
@@ -14,60 +31,199 @@ export interface LiveQuotesBatchResponse {
   failedNames: string[];
 }
 
-/**
- * Converts user-entered symbol + market/assetClass into Tencent Finance query key:
- * - CN Fund -> jj011452
- * - CN Stock / A-ETF -> sh600519 / sh510300 / sh518880 / sz159915 / sz000858 / bj835185
- * - HK Stock / HK-ETF -> hk00700 / hk02800
- * - US Stock / US-ETF -> usNVDA / usQQQ / usAAPL
- */
-export function buildTencentQueryKey(asset: InvestmentAsset): string | null {
-  const raw = asset.symbol.trim().toUpperCase();
-  if (!raw) return null;
+export interface ParsedTencentQuoteItem {
+  key: string;
+  name: string;
+  code: string;
+  price: number;
+  instrumentType: string;
+}
 
-  if (asset.assetClass === 'FUND') {
-    const digits = raw.replace(/\D/g, '');
-    if (digits.length === 6) return `jj${digits}`;
-    return null;
+function normalizeSymbolInput(rawSymbol: string): {
+  explicitPrefix: 'sh' | 'sz' | 'bj' | 'jj' | null;
+  core: string;
+} {
+  const raw = rawSymbol.trim().toUpperCase();
+  if (!raw) return { explicitPrefix: null, core: '' };
+
+  const prefixMatch = raw.match(/^(SH|SZ|BJ|JJ)(\d{6})$/);
+  if (prefixMatch) {
+    return {
+      explicitPrefix: prefixMatch[1].toLowerCase() as 'sh' | 'sz' | 'bj' | 'jj',
+      core: prefixMatch[2],
+    };
   }
 
-  if (asset.market === 'CN') {
-    if (/^(SH|SZ|BJ)\d{6}$/.test(raw)) return raw.toLowerCase();
-    const digits = raw.replace(/\D/g, '');
-    if (digits.length !== 6) return null;
-    // Shanghai: 6xxxx (A-shares), 5xxxx (Shanghai ETFs e.g. 510300, 518880)
-    if (digits.startsWith('6') || digits.startsWith('5')) {
-      return `sh${digits}`;
-    }
-    // Beijing Stock Exchange: 4xxxx / 8xxxx / 92xxxx
-    if (digits.startsWith('4') || digits.startsWith('8') || digits.startsWith('92')) {
-      return `bj${digits}`;
-    }
-    // Shenzhen: 0xxxx, 3xxxx, 15xxxx/16xxxx/18xxxx (Shenzhen ETFs/LOFs)
-    return `sz${digits}`;
+  const suffixMatch = raw.match(/^(\d{6})\.(SH|SZ|BJ|OF)$/);
+  if (suffixMatch) {
+    const ext = suffixMatch[2];
+    return {
+      explicitPrefix:
+        ext === 'OF' ? 'jj' : (ext.toLowerCase() as 'sh' | 'sz' | 'bj'),
+      core: suffixMatch[1],
+    };
   }
 
-  if (asset.market === 'HK') {
-    const cleaned = raw.replace(/^HK/i, '').replace(/\.HK$/i, '');
-    const digits = cleaned.replace(/\D/g, '');
-    if (!digits) return null;
-    return `hk${digits.padStart(5, '0')}`;
-  }
-
-  if (asset.market === 'US') {
-    const cleaned = raw.replace(/^US/i, '').replace(/\.US$/i, '');
-    if (!/^[A-Z0-9.-]+$/.test(cleaned)) return null;
-    return `us${cleaned}`;
-  }
-
-  return null;
+  return { explicitPrefix: null, core: raw };
 }
 
 /**
- * Parses Tencent qt.gtimg.cn plain-text payload into a map of queryKey -> numeric price.
+ * Builds candidate Tencent query keys ordered by highest priority for stocks, A-share funds (ETF/LOF/off-exchange), and bonds.
  */
-export function parseTencentQuotesText(rawText: string): Map<string, number> {
-  const map = new Map<string, number>();
+export function buildTencentQueryCandidates(input: {
+  assetClass: AssetClass;
+  market: MarketCode;
+  symbol: string;
+}): string[] {
+  const { explicitPrefix, core } = normalizeSymbolInput(input.symbol);
+  if (!core) return [];
+
+  // HK Market (Stocks, HK ETFs, HK Bond ETFs)
+  if (input.market === 'HK') {
+    const cleaned = core.replace(/^HK/i, '').replace(/\.HK$/i, '');
+    const digits = cleaned.replace(/\D/g, '');
+    if (!digits) return [];
+    return [`hk${digits.padStart(5, '0')}`];
+  }
+
+  // US Market (Stocks, US ETFs, US Treasury/Bond ETFs e.g. TLT, SGOV)
+  if (input.market === 'US') {
+    const cleaned = core.replace(/^US/i, '').replace(/\.US$/i, '');
+    if (!/^[A-Z0-9.-]+$/.test(cleaned)) return [];
+    return [`us${cleaned}`];
+  }
+
+  // CN Market: Explicit prefix always takes priority
+  if (explicitPrefix) {
+    return [`${explicitPrefix}${core}`];
+  }
+
+  const digits = core.replace(/\D/g, '');
+  if (digits.length !== 6) return [];
+
+  // 1. FUND (Supports both A-share exchange ETFs/LOFs and off-exchange A-share mutual funds)
+  if (input.assetClass === 'FUND') {
+    // Shanghai A-share exchange funds (50xxxx LOF/closed, 51xxxx/52xxxx/53xxxx/56xxxx/58xxxx ETFs)
+    if (/^(50|51|52|53|56|58)\d{4}$/.test(digits)) {
+      return [`sh${digits}`, `jj${digits}`];
+    }
+    // Shenzhen A-share exchange funds (15xxxx ETFs, 16xxxx LOFs, 18xxxx closed funds)
+    if (/^(15|16|18)\d{4}$/.test(digits)) {
+      return [`sz${digits}`, `jj${digits}`];
+    }
+    // Off-exchange A-share / domestic public mutual funds
+    return [`jj${digits}`];
+  }
+
+  // 2. BOND (Treasury bonds, Convertible bonds, Corporate bonds, Bond ETFs, Repo, and Public Bond Funds)
+  if (input.assetClass === 'BOND') {
+    // Shanghai Bond ETFs (e.g. 511010, 511260, 511380, 511090)
+    if (/^(51|56)\d{4}$/.test(digits)) {
+      return [`sh${digits}`, `jj${digits}`];
+    }
+    // Shenzhen Bond ETFs / LOFs (e.g. 159650, 159972, 16xxxx)
+    if (/^(15|16)\d{4}$/.test(digits)) {
+      return [`sz${digits}`, `jj${digits}`];
+    }
+    // Shanghai Treasury (010/018/019/020), Convertible Bonds (110/113/118), Repo (204), Corp Bonds (13x/18x/19x)
+    if (/^(010|018|019|020|110|113|118|204)/.test(digits)) {
+      return [`sh${digits}`, `sz${digits}`, `jj${digits}`];
+    }
+    // Shenzhen Treasury (10xxxx), Corp Bonds (111/112/14x), Convertible Bonds (123/127/128), Repo (1318xx)
+    if (/^(10|111|112|123|127|128|1318|14)/.test(digits)) {
+      return [`sz${digits}`, `sh${digits}`, `jj${digits}`];
+    }
+    // Shanghai/Shenzhen 13xxxx corporate bonds
+    if (digits.startsWith('13')) {
+      return [`sh${digits}`, `sz${digits}`, `jj${digits}`];
+    }
+    // Beijing Stock Exchange bonds (81xxxx, 40xxxx)
+    if (/^(81|40)/.test(digits)) {
+      return [`bj${digits}`, `sh${digits}`, `sz${digits}`];
+    }
+    // Off-exchange pure bond / short-term bond mutual funds (e.g. 006662, 000191)
+    return [`jj${digits}`, `sh${digits}`, `sz${digits}`];
+  }
+
+  // 3. STOCK / A-Share ETF
+  if (input.market === 'CN') {
+    if (digits.startsWith('6') || digits.startsWith('5')) {
+      return [`sh${digits}`];
+    }
+    if (digits.startsWith('4') || digits.startsWith('8') || digits.startsWith('92')) {
+      return [`bj${digits}`];
+    }
+    return [`sz${digits}`];
+  }
+
+  return [];
+}
+
+/**
+ * Returns the primary Tencent Finance query key for an asset (backward-compatible helper).
+ */
+export function buildTencentQueryKey(
+  asset: Pick<InvestmentAsset, 'assetClass' | 'market' | 'symbol'>
+): string | null {
+  const candidates = buildTencentQueryCandidates(asset);
+  return candidates.length > 0 ? candidates[0] : null;
+}
+
+export function resolveQuoteSourceLabel(
+  key: string,
+  instrumentType: string,
+  assetClass: AssetClass
+): string {
+  if (key.startsWith('jj')) {
+    return assetClass === 'BOND'
+      ? '天天/腾讯公募债基净值'
+      : '天天/腾讯公募基金净值';
+  }
+  const exch = key.startsWith('sh')
+    ? '上交所'
+    : key.startsWith('sz')
+      ? '深交所'
+      : key.startsWith('bj')
+        ? '北交所'
+        : '';
+
+  if (instrumentType === 'ZQ-KZZ') return `${exch}可转债实时行情`;
+  if (instrumentType === 'ZQ-GZ') return `${exch}国债实时行情`;
+  if (instrumentType === 'ZQ-NHG') return `${exch}国债逆回购行情`;
+  if (instrumentType.startsWith('ZQ')) return `${exch}债券实时行情`;
+
+  if (instrumentType === 'ETF' || instrumentType === 'LOF') {
+    if (assetClass === 'BOND') return `${exch}债券${instrumentType}实时行情`;
+    if (assetClass === 'FUND') return `${exch}A股基金(${instrumentType})实时行情`;
+    return `${exch}${instrumentType}实时行情`;
+  }
+
+  if (key.startsWith('hk')) {
+    return assetClass === 'BOND'
+      ? '港交所债券ETF实时行情'
+      : assetClass === 'FUND'
+        ? '港交所基金实时行情'
+        : '港交所实时行情';
+  }
+  if (key.startsWith('us')) {
+    return assetClass === 'BOND'
+      ? '美股债券ETF实时行情'
+      : assetClass === 'FUND'
+        ? '美股基金实时行情'
+        : '美股实时行情';
+  }
+  if (assetClass === 'BOND') return `${exch || '交易所'}债券实时行情`;
+  if (assetClass === 'FUND') return `${exch || 'A股'}场内基金实时行情`;
+  return `${exch || '腾讯'}实时行情`;
+}
+
+/**
+ * Parses Tencent qt.gtimg.cn payload into rich quote details (price, name, code, instrumentType).
+ */
+export function parseTencentQuotesDetailed(
+  rawText: string
+): Map<string, ParsedTencentQuoteItem> {
+  const map = new Map<string, ParsedTencentQuoteItem>();
   const lines = rawText.split(/\r?\n/);
 
   for (const line of lines) {
@@ -78,39 +234,202 @@ export function parseTencentQuotesText(rawText: string): Map<string, number> {
     if (fields.length < 4) continue;
 
     let priceStr = '';
+    let name = '';
+    let code = '';
+    let instrumentType = '';
+
     if (key.startsWith('jj')) {
       // Mutual fund format: code~name~0~0~~unitNav~accNav~dailyChangePct~date~
+      code = (fields[0] || '').trim();
+      name = (fields[1] || '').trim();
       priceStr = fields[5] || fields[6] || '';
+      instrumentType = 'JJ';
     } else {
-      // Stock / ETF format: market~name~code~currentPrice~prevClose~...
+      // Stock / ETF / Bond format: market~name~code~currentPrice~prevClose~...~fields[61]=type
+      name = (fields[1] || '').trim();
+      code = (fields[2] || '').trim();
       priceStr = fields[3] || fields[4] || '';
+      instrumentType = (fields[61] || '').trim();
     }
 
     const price = parseFloat(priceStr);
     if (Number.isFinite(price) && price > 0) {
-      map.set(key, roundTo(price, 4));
+      map.set(key, {
+        key,
+        name,
+        code,
+        price: roundTo(price, 4),
+        instrumentType,
+      });
     }
   }
   return map;
 }
 
-async function httpGetText(nativeUrl: string, webProxyPath: string): Promise<string> {
+/**
+ * Backward-compatible simple price map parser.
+ */
+export function parseTencentQuotesText(rawText: string): Map<string, number> {
+  const detailed = parseTencentQuotesDetailed(rawText);
+  const simple = new Map<string, number>();
+  for (const [k, v] of detailed.entries()) {
+    simple.set(k, v.price);
+  }
+  return simple;
+}
+
+function isCandidateAcceptableForClass(
+  item: ParsedTencentQuoteItem,
+  assetClass: AssetClass,
+  hasExplicitPrefix: boolean
+): boolean {
+  if (hasExplicitPrefix) return true;
+  if (assetClass === 'BOND' && !item.key.startsWith('jj')) {
+    // Prevent 6-digit off-exchange bond fund codes (e.g. 000191 / 000662) from matching A-share indices (ZS) or equities (GP)
+    if (
+      item.instrumentType === 'ZS' ||
+      item.instrumentType.startsWith('GP')
+    ) {
+      return false;
+    }
+  }
+  if (assetClass === 'FUND' && !item.key.startsWith('jj')) {
+    if (item.instrumentType === 'ZS' || item.instrumentType.startsWith('GP')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function containsGarbledChars(text: string): boolean {
+  return text.includes('\uFFFD');
+}
+
+export function base64ToUint8Array(base64: string): Uint8Array {
+  const cleaned = base64
+    .replace(/^data:[^;]*;base64,/i, '')
+    .replace(/\s+/g, '')
+    .replace(/-/g, '+')
+    .replace(/_/g, '/');
+  if (!cleaned) return new Uint8Array(0);
+  const padLen = cleaned.length % 4;
+  const padded = padLen === 0 ? cleaned : cleaned + '='.repeat(4 - padLen);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function extractCharsetFromContentType(
+  contentType?: string | null
+): string | null {
+  if (!contentType) return null;
+  const m = contentType.match(/charset\s*=\s*["']?([^"';\s]+)/i);
+  return m ? m[1].trim().toLowerCase() : null;
+}
+
+function extractCharsetFromHeaders(
+  headers?: Record<string, string>
+): string | null {
+  if (!headers) return null;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'content-type' && typeof v === 'string') {
+      return extractCharsetFromContentType(v);
+    }
+  }
+  return null;
+}
+
+export function decodeResponseBytes(
+  bytes: Uint8Array,
+  preferredEncoding: 'utf-8' | 'gbk' = 'utf-8',
+  contentTypeCharset?: string | null
+): string {
+  const normalizedHeader = contentTypeCharset?.trim().toLowerCase() ?? '';
+  const candidates: string[] = [];
+
+  if (
+    normalizedHeader === 'gbk' ||
+    normalizedHeader === 'gb2312' ||
+    normalizedHeader === 'gb18030' ||
+    normalizedHeader === 'x-gbk'
+  ) {
+    candidates.push('gb18030', 'gbk', 'utf-8');
+  } else if (normalizedHeader === 'utf-8' || normalizedHeader === 'utf8') {
+    candidates.push('utf-8', 'gb18030', 'gbk');
+  } else if (preferredEncoding === 'gbk') {
+    candidates.push('gb18030', 'gbk', 'utf-8');
+  } else {
+    candidates.push('utf-8', 'gb18030', 'gbk');
+  }
+
+  for (const enc of candidates) {
+    try {
+      return new TextDecoder(enc).decode(bytes);
+    } catch {
+      // Try next supported TextDecoder encoding
+    }
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+export function decodeCapacitorBinaryText(
+  data: unknown,
+  encoding: 'utf-8' | 'gbk' = 'utf-8',
+  headers?: Record<string, string>
+): string {
+  const headerCharset = extractCharsetFromHeaders(headers);
+  if (data instanceof Uint8Array) {
+    return decodeResponseBytes(data, encoding, headerCharset);
+  }
+  if (data instanceof ArrayBuffer) {
+    return decodeResponseBytes(new Uint8Array(data), encoding, headerCharset);
+  }
+  if (typeof data === 'string') {
+    // CapacitorHttp on Android/iOS encodes responseType: 'arraybuffer' as Base64 raw bytes,
+    // bypassing Android InputStreamReader's hardcoded UTF-8 decoding for GBK responses.
+    try {
+      const bytes = base64ToUint8Array(data);
+      return decodeResponseBytes(bytes, encoding, headerCharset);
+    } catch {
+      return data;
+    }
+  }
+  return JSON.stringify(data ?? '');
+}
+
+async function httpGetText(
+  nativeUrl: string,
+  webProxyPath: string,
+  encoding: 'utf-8' | 'gbk' = 'utf-8'
+): Promise<string> {
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url: nativeUrl,
-      responseType: 'text',
+      responseType: 'arraybuffer',
     });
-    if (typeof res.data === 'string') return res.data;
-    return JSON.stringify(res.data);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`网络请求失败 (${res.status})`);
+    }
+    return decodeCapacitorBinaryText(res.data, encoding, res.headers);
   }
   const resp = await fetch(webProxyPath);
   if (!resp.ok) {
-    throw new Error(`行情请求失败 (${resp.status})`);
+    throw new Error(`网络请求失败 (${resp.status})`);
   }
-  return resp.text();
+  const buf = await resp.arrayBuffer();
+  const headerCharset = extractCharsetFromContentType(
+    resp.headers.get('content-type')
+  );
+  return decodeResponseBytes(new Uint8Array(buf), encoding, headerCharset);
 }
 
-async function httpGetJson<T>(nativeUrl: string, webProxyPath: string): Promise<T> {
+async function httpGetJson<T>(
+  nativeUrl: string,
+  webProxyPath: string
+): Promise<T> {
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url: nativeUrl,
@@ -121,9 +440,50 @@ async function httpGetJson<T>(nativeUrl: string, webProxyPath: string): Promise<
   }
   const resp = await fetch(webProxyPath);
   if (!resp.ok) {
-    throw new Error(`行情请求失败 (${resp.status})`);
+    throw new Error(`网络请求失败 (${resp.status})`);
   }
   return (await resp.json()) as T;
+}
+
+/**
+ * Interactive real-time lookup when user enters a Bond, A-share Fund, or Stock code in the form.
+ */
+export async function lookupSingleSymbolLiveQuote(input: {
+  assetClass: AssetClass;
+  market: MarketCode;
+  symbol: string;
+}): Promise<SingleSymbolQuoteLookup | null> {
+  const candidates = buildTencentQueryCandidates(input);
+  if (candidates.length === 0) return null;
+
+  const { explicitPrefix } = normalizeSymbolInput(input.symbol);
+  const rawText = await httpGetText(
+    `https://qt.gtimg.cn/q=${candidates.join(',')}`,
+    `/api-quote/tencent/q=${candidates.join(',')}`,
+    'gbk'
+  );
+  const parsedMap = parseTencentQuotesDetailed(rawText);
+
+  for (const cand of candidates) {
+    const item = parsedMap.get(cand);
+    if (!item) continue;
+    if (!isCandidateAcceptableForClass(item, input.assetClass, Boolean(explicitPrefix))) {
+      continue;
+    }
+    return {
+      matchedKey: cand,
+      symbol: item.code || input.symbol.trim().toUpperCase(),
+      name: item.name,
+      price: item.price,
+      sourceLabel: resolveQuoteSourceLabel(
+        cand,
+        item.instrumentType,
+        input.assetClass
+      ),
+      instrumentType: item.instrumentType,
+    };
+  }
+  return null;
 }
 
 /**
@@ -158,56 +518,83 @@ export async function fetchChinaGoldSpotPriceCny(): Promise<number | null> {
 }
 
 /**
- * Fetches live quotes for all eligible stocks, ETFs, China funds, and domestic gold (CNY/g).
+ * Fetches live quotes for all eligible stocks, ETFs, A-share & off-exchange funds, bonds, and domestic gold (CNY/g).
  */
 export async function fetchLivePortfolioQuotes(
   assets: InvestmentAsset[]
 ): Promise<LiveQuotesBatchResponse> {
-  const keyToAssets = new Map<string, InvestmentAsset[]>();
+  const assetCandidates = new Map<
+    string,
+    { asset: InvestmentAsset; candidates: string[]; hasExplicit: boolean }
+  >();
+  const allKeysSet = new Set<string>();
   const failedNames: string[] = [];
 
   for (const asset of assets) {
-    if (asset.assetClass === 'GOLD_PAPER' || asset.assetClass === 'GOLD_PHYSICAL') {
+    if (
+      asset.assetClass === 'GOLD_PAPER' ||
+      asset.assetClass === 'GOLD_PHYSICAL' ||
+      asset.assetClass === 'CASH'
+    ) {
       continue;
     }
-    const qKey = buildTencentQueryKey(asset);
-    if (!qKey) {
+    const candidates = buildTencentQueryCandidates(asset);
+    if (candidates.length === 0) {
       if (asset.symbol.trim()) {
         failedNames.push(`${asset.name}(代码格式未识别)`);
       }
       continue;
     }
-    const list = keyToAssets.get(qKey) ?? [];
-    list.push(asset);
-    keyToAssets.set(qKey, list);
+    const { explicitPrefix } = normalizeSymbolInput(asset.symbol);
+    assetCandidates.set(asset.id, {
+      asset,
+      candidates,
+      hasExplicit: Boolean(explicitPrefix),
+    });
+    for (const k of candidates) allKeysSet.add(k);
   }
 
-  const queryKeys = Array.from(keyToAssets.keys());
-  const [goldSpotPriceCny, tencentMap] = await Promise.all([
+  const queryKeys = Array.from(allKeysSet);
+  const [goldSpotPriceCny, detailedMap] = await Promise.all([
     fetchChinaGoldSpotPriceCny(),
     queryKeys.length > 0
       ? httpGetText(
           `https://qt.gtimg.cn/q=${queryKeys.join(',')}`,
-          `/api-quote/tencent/q=${queryKeys.join(',')}`
+          `/api-quote/tencent/q=${queryKeys.join(',')}`,
+          'gbk'
         )
-          .then(parseTencentQuotesText)
-          .catch(() => new Map<string, number>())
-      : Promise.resolve(new Map<string, number>()),
+          .then(parseTencentQuotesDetailed)
+          .catch(() => new Map<string, ParsedTencentQuoteItem>())
+      : Promise.resolve(new Map<string, ParsedTencentQuoteItem>()),
   ]);
 
   const assetQuotes: LiveQuoteResult[] = [];
-  for (const [key, matchingAssets] of keyToAssets.entries()) {
-    const price = tencentMap.get(key);
-    for (const a of matchingAssets) {
-      if (price && price > 0) {
-        assetQuotes.push({
-          assetId: a.id,
-          price,
-          sourceLabel: key.startsWith('jj') ? '天天/腾讯基金净值' : '腾讯实时行情',
-        });
-      } else {
-        failedNames.push(a.name);
+  for (const { asset, candidates, hasExplicit } of assetCandidates.values()) {
+    let matched: ParsedTencentQuoteItem | null = null;
+    for (const cand of candidates) {
+      const item = detailedMap.get(cand);
+      if (
+        item &&
+        isCandidateAcceptableForClass(item, asset.assetClass, hasExplicit)
+      ) {
+        matched = item;
+        break;
       }
+    }
+    if (matched && matched.price > 0) {
+      assetQuotes.push({
+        assetId: asset.id,
+        price: matched.price,
+        name: matched.name,
+        matchedKey: matched.key,
+        sourceLabel: resolveQuoteSourceLabel(
+          matched.key,
+          matched.instrumentType,
+          asset.assetClass
+        ),
+      });
+    } else {
+      failedNames.push(asset.name);
     }
   }
 
@@ -215,5 +602,151 @@ export async function fetchLivePortfolioQuotes(
     goldSpotPriceCny,
     assetQuotes,
     failedNames,
+  };
+}
+
+/**
+ * Parses Bank of China (中国银行外汇牌价) HTML table into SGD / HKD / USD selling rates (现汇卖出价 / 售汇价).
+ * BOC quotes per 100 units of foreign currency -> divided by 100 for 1 Foreign = X CNY.
+ */
+export function parseBocWhpjSellingRates(
+  html: string,
+  fetchedAt = new Date().toISOString()
+): Partial<Record<ForeignCurrencyCode, LiveFxSellingRate>> {
+  const result: Partial<Record<ForeignCurrencyCode, LiveFxSellingRate>> = {};
+  const nameToCode: Record<string, ForeignCurrencyCode> = {
+    新加坡元: 'SGD',
+    港币: 'HKD',
+    美元: 'USD',
+  };
+
+  const rows = html.match(/<tr[\s\S]*?<\/tr>/gi) ?? [];
+  for (const row of rows) {
+    const cells = (row.match(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi) ?? []).map(
+      (c) =>
+        c
+          .replace(/<[^>]+>/g, '')
+          .replace(/&nbsp;/gi, ' ')
+          .trim()
+    );
+    if (cells.length < 6) continue;
+    const code = nameToCode[cells[0]];
+    if (!code || result[code]) continue;
+
+    // BOC columns: [0:货币名称, 1:现汇买入价, 2:现钞买入价, 3:现汇卖出价(售汇价), 4:现钞卖出价, 5:中行折算价, 6:发布时间]
+    const rawSelling = parseFloat(cells[3]) || parseFloat(cells[4]);
+    const rawBuying = parseFloat(cells[1]) || parseFloat(cells[2]);
+    if (!Number.isFinite(rawSelling) || rawSelling <= 0) continue;
+
+    result[code] = {
+      currency: code,
+      sellingRateCny: roundTo(rawSelling / 100, 4),
+      buyingRateCny:
+        Number.isFinite(rawBuying) && rawBuying > 0
+          ? roundTo(rawBuying / 100, 4)
+          : roundTo(rawSelling / 100, 4),
+      sourceBank: '中国银行售汇牌价(现汇卖出)',
+      publishedAt: cells[6] || '',
+      fetchedAt,
+    };
+  }
+
+  return result;
+}
+
+/**
+ * Parses China Merchants Bank (招商银行外汇牌价 JSON) into SGD / HKD / USD selling rates (rthOfr 现汇卖出价 / 售汇价).
+ */
+export function parseCmbFxSellingRates(
+  payload: unknown,
+  fetchedAt = new Date().toISOString()
+): Partial<Record<ForeignCurrencyCode, LiveFxSellingRate>> {
+  const result: Partial<Record<ForeignCurrencyCode, LiveFxSellingRate>> = {};
+  const body = (payload as { body?: Record<string, unknown>[] })?.body;
+  if (!Array.isArray(body)) return result;
+
+  const nameToCode: Record<string, ForeignCurrencyCode> = {
+    新加坡元: 'SGD',
+    港币: 'HKD',
+    美元: 'USD',
+  };
+
+  for (const item of body) {
+    const name = String(item.ccyNbr ?? '').trim();
+    const code = nameToCode[name];
+    if (!code || result[code]) continue;
+
+    const rawSelling =
+      parseFloat(String(item.rthOfr ?? '')) ||
+      parseFloat(String(item.rtcOfr ?? ''));
+    const rawBuying =
+      parseFloat(String(item.rthBid ?? '')) ||
+      parseFloat(String(item.rtcBid ?? ''));
+    if (!Number.isFinite(rawSelling) || rawSelling <= 0) continue;
+
+    const ratDat = String(item.ratDat ?? '').trim();
+    const ratTim = String(item.ratTim ?? '').trim();
+    result[code] = {
+      currency: code,
+      sellingRateCny: roundTo(rawSelling / 100, 4),
+      buyingRateCny:
+        Number.isFinite(rawBuying) && rawBuying > 0
+          ? roundTo(rawBuying / 100, 4)
+          : roundTo(rawSelling / 100, 4),
+      sourceBank: '招商银行售汇牌价(现汇卖出)',
+      publishedAt: `${ratDat} ${ratTim}`.trim(),
+      fetchedAt,
+    };
+  }
+
+  return result;
+}
+
+/**
+ * Fetches live bank FX selling rates (售汇价 / 现汇卖出价) for SGD, HKD, and USD.
+ * Uses Bank of China (中国银行) as primary benchmark and China Merchants Bank (招商银行) JSON API as automatic fallback.
+ */
+export async function fetchLiveBankFxSellingRates(): Promise<
+  Record<ForeignCurrencyCode, LiveFxSellingRate>
+> {
+  const nowIso = new Date().toISOString();
+  let merged: Partial<Record<ForeignCurrencyCode, LiveFxSellingRate>> = {};
+
+  try {
+    const bocHtml = await httpGetText(
+      'https://www.boc.cn/sourcedb/whpj/index.html',
+      '/api-fx/boc/sourcedb/whpj/index.html',
+      'utf-8'
+    );
+    merged = { ...parseBocWhpjSellingRates(bocHtml, nowIso) };
+  } catch {
+    // Fallback to CMB JSON API below
+  }
+
+  if (!merged.SGD || !merged.HKD || !merged.USD) {
+    try {
+      const cmbJson = await httpGetJson<unknown>(
+        'https://fx.cmbchina.com/api/v1/fx/rate',
+        '/api-fx/cmb/api/v1/fx/rate'
+      );
+      const cmbParsed = parseCmbFxSellingRates(cmbJson, nowIso);
+      merged = {
+        SGD: merged.SGD ?? cmbParsed.SGD,
+        HKD: merged.HKD ?? cmbParsed.HKD,
+        USD: merged.USD ?? cmbParsed.USD,
+      };
+    } catch {
+      // Handled by completeness check below
+    }
+  }
+
+  if (!merged.SGD || !merged.HKD || !merged.USD) {
+    throw new Error('实时售汇牌价获取失败，请检查网络连接后重试');
+  }
+
+  return {
+    SGD: merged.SGD,
+    HKD: merged.HKD,
+    USD: merged.USD,
   };
 }

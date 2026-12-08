@@ -23,6 +23,16 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api-quote\/eastmoney/, ''),
       },
+      '/api-fx/boc': {
+        target: 'https://www.boc.cn',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api-fx\/boc/, ''),
+      },
+      '/api-fx/cmb': {
+        target: 'https://fx.cmbchina.com',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api-fx\/cmb/, ''),
+      },
     },
   },
 });

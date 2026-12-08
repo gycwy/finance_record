@@ -67,6 +67,7 @@ export const SCHEMA_STATEMENTS: string[] = [
     current_price    REAL NOT NULL DEFAULT 0,
     target_cap_cny   REAL,
     strategy_note    TEXT NOT NULL DEFAULT '',
+    quote_source     TEXT NOT NULL DEFAULT '',
     price_updated_at TEXT NOT NULL,
     sort_order       INTEGER NOT NULL DEFAULT 0
   );`,
@@ -85,6 +86,46 @@ export const SCHEMA_STATEMENTS: string[] = [
     FOREIGN KEY (asset_id) REFERENCES investment_assets(id) ON DELETE CASCADE
   );`,
   `CREATE INDEX IF NOT EXISTS idx_trades_asset ON investment_trades(asset_id);`,
+
+  `CREATE TABLE IF NOT EXISTS dca_plans (
+    id                   TEXT PRIMARY KEY,
+    target_asset_id      TEXT NOT NULL,
+    cash_asset_id        TEXT NOT NULL,
+    amount_per_day       REAL NOT NULL,
+    fee_per_trade        REAL NOT NULL DEFAULT 0,
+    start_date           TEXT NOT NULL,
+    last_executed_date   TEXT,
+    enabled              INTEGER NOT NULL DEFAULT 1,
+    total_executed_count INTEGER NOT NULL DEFAULT 0,
+    total_executed_amt   REAL NOT NULL DEFAULT 0,
+    note                 TEXT NOT NULL DEFAULT '',
+    created_at           TEXT NOT NULL
+  );`,
+
+  `CREATE TABLE IF NOT EXISTS dca_executions (
+    id                   TEXT PRIMARY KEY,
+    plan_id              TEXT NOT NULL,
+    trade_date           TEXT NOT NULL,
+    target_asset_id      TEXT NOT NULL,
+    cash_asset_id        TEXT NOT NULL,
+    deducted_cash_amount REAL NOT NULL,
+    invested_amount      REAL NOT NULL,
+    fee                  REAL NOT NULL DEFAULT 0,
+    unit_price           REAL NOT NULL,
+    purchased_quantity   REAL NOT NULL,
+    created_at           TEXT NOT NULL,
+    UNIQUE(plan_id, trade_date)
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_dca_exec_plan ON dca_executions(plan_id);`,
+
+  `CREATE TABLE IF NOT EXISTS live_fx_rates (
+    currency         TEXT PRIMARY KEY,
+    selling_rate_cny REAL NOT NULL,
+    buying_rate_cny  REAL NOT NULL DEFAULT 0,
+    source_bank      TEXT NOT NULL DEFAULT '',
+    published_at     TEXT NOT NULL DEFAULT '',
+    fetched_at       TEXT NOT NULL
+  );`,
 
   `CREATE TABLE IF NOT EXISTS app_settings (
     key   TEXT PRIMARY KEY,

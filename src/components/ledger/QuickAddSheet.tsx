@@ -42,7 +42,6 @@ interface QuickAddSheetProps {
 const TX_TABS: { type: TransactionType; label: string }[] = [
   { type: 'EXPENSE', label: '日常开支' },
   { type: 'FIXED_LARGE', label: '房租学费' },
-  { type: 'REFUND', label: '退款冲销' },
   { type: 'INCOME', label: '收入' },
   { type: 'TRANSFER', label: '互转还款' },
 ];
@@ -81,8 +80,13 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
   useEffect(() => {
     if (!open) return;
     if (editingTx) {
-      setTxType(editingTx.txType);
-      setCategoryId(editingTx.categoryId);
+      // Legacy REFUND records open smoothly under the unified INCOME tab
+      const normalizedType: TransactionType =
+        editingTx.txType === 'REFUND' ? 'INCOME' : editingTx.txType;
+      const normalizedCatId =
+        editingTx.txType === 'REFUND' ? 'income_main' : editingTx.categoryId;
+      setTxType(normalizedType);
+      setCategoryId(normalizedCatId);
       setQuickTag(editingTx.quickTag);
       setCurrency(editingTx.currency);
       setAccountId(editingTx.accountId);
@@ -196,9 +200,13 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
         accountId,
         isSettled,
         inBudget:
-          txType === 'FIXED_LARGE' || txType === 'INCOME' || txType === 'TRANSFER'
+          txType === 'FIXED_LARGE' || txType === 'TRANSFER'
             ? false
-            : inBudget,
+            : txType === 'INCOME'
+              ? isCustodial
+                ? false
+                : inBudget
+              : inBudget,
         isCustodial: txType === 'INCOME' ? isCustodial : false,
         note,
       };
@@ -248,7 +256,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
       <div className="space-y-4">
         {/* Transaction Type Segmented Control */}
         <div
-          className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-slate-100"
+          className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100"
           role="tablist"
           aria-label="记账类型"
         >
@@ -437,17 +445,40 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
             </button>
           )}
           {txType === 'INCOME' && (
-            <button
-              type="button"
-              onClick={() => setIsCustodial((v) => !v)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
-                isCustodial
-                  ? 'bg-amber-50 border-amber-300 text-amber-800'
-                  : 'bg-slate-50 border-slate-200 text-slate-700'
-              }`}
-            >
-              {isCustodial ? '性质: 代管资金 (不计个人收入)' : '性质: 个人收入'}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={isCustodial}
+                onClick={() => setInBudget((v) => !v)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border disabled:opacity-50 ${
+                  !isCustodial && inBudget
+                    ? 'bg-teal-50 border-teal-300 text-teal-800'
+                    : 'bg-slate-50 border-slate-200 text-slate-600'
+                }`}
+              >
+                {!isCustodial && inBudget
+                  ? '抵扣: 抵扣月计总支出'
+                  : '抵扣: 仅记收入 (不抵扣支出)'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setIsCustodial((prev) => {
+                    const next = !prev;
+                    if (next) setInBudget(false);
+                    else setInBudget(true);
+                    return next;
+                  })
+                }
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
+                  isCustodial
+                    ? 'bg-amber-50 border-amber-300 text-amber-800'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                {isCustodial ? '性质: 代管资金 (不抵扣支出)' : '性质: 个人收入'}
+              </button>
+            </>
           )}
         </div>
 

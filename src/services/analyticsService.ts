@@ -66,7 +66,7 @@ export async function getMonthlyTrend(limit = 8): Promise<MonthlyTrendItem[]> {
     `SELECT
        substr(tx_date, 1, 7) AS ym,
        SUM(CASE WHEN tx_type = 'EXPENSE' AND in_budget = 1 THEN amount_cny_minor ELSE 0 END) AS daily_minor,
-       SUM(CASE WHEN tx_type = 'REFUND' AND in_budget = 1 THEN amount_cny_minor ELSE 0 END) AS refund_minor,
+       SUM(CASE WHEN (tx_type = 'REFUND' AND in_budget = 1) OR (tx_type = 'INCOME' AND is_custodial = 0 AND in_budget = 1) THEN amount_cny_minor ELSE 0 END) AS refund_minor,
        SUM(CASE WHEN tx_type = 'FIXED_LARGE' OR (tx_type = 'EXPENSE' AND in_budget = 0) THEN amount_cny_minor ELSE 0 END) AS fixed_minor
      FROM transactions
      GROUP BY ym

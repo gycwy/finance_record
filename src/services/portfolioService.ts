@@ -12,7 +12,10 @@ import type {
 import { generateId, getTodayIso, roundTo } from '../utils/format';
 import { getEffectiveCnyRatesMap } from './fxService';
 import { getAppSettings, saveAppSetting } from './ledgerService';
-import { fetchLivePortfolioQuotes } from './quoteService';
+import {
+  containsGarbledChars,
+  fetchLivePortfolioQuotes,
+} from './quoteService';
 
 function mapAssetRow(row: Record<string, unknown>): InvestmentAsset {
   return {
@@ -31,6 +34,7 @@ function mapAssetRow(row: Record<string, unknown>): InvestmentAsset {
         ? Number(row.target_cap_cny)
         : null,
     strategyNote: String(row.strategy_note ?? ''),
+    quoteSource: String(row.quote_source ?? ''),
     priceUpdatedAt: String(row.price_updated_at),
     sortOrder: Number(row.sort_order ?? 0),
   };
@@ -53,6 +57,18 @@ function mapTradeRow(row: Record<string, unknown>): InvestmentTrade {
 
 export function isGoldAsset(assetClass: AssetClass): boolean {
   return assetClass === 'GOLD_PAPER' || assetClass === 'GOLD_PHYSICAL';
+}
+
+export function isCashAsset(assetClass: AssetClass): boolean {
+  return assetClass === 'CASH';
+}
+
+export function isBondAsset(assetClass: AssetClass): boolean {
+  return assetClass === 'BOND';
+}
+
+export function isStockOrFundAsset(assetClass: AssetClass): boolean {
+  return assetClass === 'STOCK' || assetClass === 'FUND';
 }
 
 export async function listInvestmentAssets(): Promise<InvestmentAsset[]> {
@@ -86,6 +102,7 @@ export interface CreateAssetInput {
   currentPrice: number;
   targetCapCny?: number | null;
   strategyNote?: string;
+  quoteSource?: string;
 }
 
 export async function createInvestmentAsset(
@@ -106,8 +123,8 @@ export async function createInvestmentAsset(
   await db.run(
     `INSERT INTO investment_assets
      (id, asset_class, symbol, name, market, currency, quantity, avg_cost_price,
-      extra_fee_total, current_price, target_cap_cny, strategy_note, price_updated_at, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      extra_fee_total, current_price, target_cap_cny, strategy_note, quote_source, price_updated_at, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     [
       id,
       input.assetClass,
@@ -121,6 +138,7 @@ export async function createInvestmentAsset(
       roundTo(input.currentPrice, 4),
       input.targetCapCny && input.targetCapCny > 0 ? roundTo(input.targetCapCny, 2) : null,
       input.strategyNote?.trim() ?? '',
+      input.quoteSource?.trim() ?? '',
       today,
     ]
   );
@@ -156,6 +174,7 @@ export async function createInvestmentAsset(
     targetCapCny:
       input.targetCapCny && input.targetCapCny > 0 ? roundTo(input.targetCapCny, 2) : null,
     strategyNote: input.strategyNote?.trim() ?? '',
+    quoteSource: input.quoteSource?.trim() ?? '',
     priceUpdatedAt: today,
     sortOrder: 0,
   };
@@ -197,13 +216,17 @@ export async function updateAssetSnapshot(
       patch.strategyNote !== undefined
         ? patch.strategyNote.trim()
         : existing.strategyNote,
+    quoteSource:
+      patch.quoteSource !== undefined
+        ? patch.quoteSource.trim()
+        : existing.quoteSource,
     priceUpdatedAt: today,
   };
 
   await db.run(
     `UPDATE investment_assets
      SET name = ?, symbol = ?, quantity = ?, avg_cost_price = ?, extra_fee_total = ?,
-         current_price = ?, target_cap_cny = ?, strategy_note = ?, price_updated_at = ?
+         current_price = ?, target_cap_cny = ?, strategy_note = ?, quote_source = ?, price_updated_at = ?
      WHERE id = ?`,
     [
       next.name,
@@ -214,6 +237,7 @@ export async function updateAssetSnapshot(
       next.currentPrice,
       next.targetCapCny,
       next.strategyNote,
+      next.quoteSource,
       next.priceUpdatedAt,
       id,
     ]
@@ -231,6 +255,22 @@ export async function updateAssetCurrentPrice(
   await db.run(
     `UPDATE investment_assets SET current_price = ?, price_updated_at = ? WHERE id = ?`,
     [roundTo(newPrice, 4), getTodayIso(), id]
+  );
+}
+
+export async function updateCashAssetBalance(
+  id: string,
+  newBalance: number
+): Promise<void> {
+  if (!Number.isFinite(newBalance) || newBalance < 0) {
+    throw new Error('现金金额不能为负数');
+  }
+  const db = await getDb();
+  await db.run(
+    `UPDATE investment_assets
+     SET quantity = ?, avg_cost_price = 1, current_price = 1, price_updated_at = ?
+     WHERE id = ?`,
+    [roundTo(newBalance, 2), getTodayIso(), id]
   );
 }
 
@@ -255,23 +295,42 @@ export async function updateAllGoldReferencePrice(pricePerGramCny: number): Prom
 export async function updatePortfolioPositionPlan(input: {
   totalBudgetCny: number;
   stocksTargetPct: number;
+  bondsTargetPct?: number;
   goldTargetPct: number;
+  cashTargetPct?: number;
 }): Promise<void> {
   if (!Number.isFinite(input.totalBudgetCny) || input.totalBudgetCny <= 0) {
     throw new Error('计划投入总金额必须大于 0');
   }
+  const bondsPct = input.bondsTargetPct !== undefined ? input.bondsTargetPct : 0;
+  const cashPct =
+    input.cashTargetPct !== undefined
+      ? input.cashTargetPct
+      : Math.max(
+          0,
+          roundTo(100 - input.stocksTargetPct - bondsPct - input.goldTargetPct, 1)
+        );
   if (
     input.stocksTargetPct < 0 ||
     input.stocksTargetPct > 100 ||
+    bondsPct < 0 ||
+    bondsPct > 100 ||
     input.goldTargetPct < 0 ||
-    input.goldTargetPct > 100
+    input.goldTargetPct > 100 ||
+    cashPct < 0 ||
+    cashPct > 100
   ) {
     throw new Error('目标仓位百分比须在 0 到 100 之间');
+  }
+  if (input.stocksTargetPct + bondsPct + input.goldTargetPct + cashPct > 100.01) {
+    throw new Error('股票基金、债券、黄金与现金的目标仓位百分比之和不能超过 100%');
   }
   await Promise.all([
     saveAppSetting('portfolioTotalBudgetCny', String(roundTo(input.totalBudgetCny, 2))),
     saveAppSetting('stocksTargetPct', String(roundTo(input.stocksTargetPct, 1))),
+    saveAppSetting('bondsTargetPct', String(roundTo(bondsPct, 1))),
     saveAppSetting('goldTargetPct', String(roundTo(input.goldTargetPct, 1))),
+    saveAppSetting('cashTargetPct', String(roundTo(cashPct, 1))),
   ]);
 }
 
@@ -300,18 +359,33 @@ export async function refreshPortfolioLivePrices(): Promise<RefreshQuotesOutcome
     );
     for (const ga of goldAssets) {
       statements.push({
-        sql: `UPDATE investment_assets SET current_price = ?, price_updated_at = ? WHERE id = ?`,
-        params: [res.goldSpotPriceCny, today, ga.id],
+        sql: `UPDATE investment_assets SET current_price = ?, quote_source = ?, price_updated_at = ? WHERE id = ?`,
+        params: [res.goldSpotPriceCny, '上海金交所AU9999实时金价', today, ga.id],
       });
       updatedCount += 1;
     }
   }
 
+  const assetById = new Map(assets.map((a) => [a.id, a]));
   for (const q of res.assetQuotes) {
-    statements.push({
-      sql: `UPDATE investment_assets SET current_price = ?, price_updated_at = ? WHERE id = ?`,
-      params: [q.price, today, q.assetId],
-    });
+    const existing = assetById.get(q.assetId);
+    const shouldRepairGarbledName =
+      existing &&
+      containsGarbledChars(existing.name) &&
+      Boolean(q.name) &&
+      !containsGarbledChars(q.name);
+
+    if (shouldRepairGarbledName) {
+      statements.push({
+        sql: `UPDATE investment_assets SET name = ?, current_price = ?, quote_source = ?, price_updated_at = ? WHERE id = ?`,
+        params: [q.name, q.price, q.sourceLabel, today, q.assetId],
+      });
+    } else {
+      statements.push({
+        sql: `UPDATE investment_assets SET current_price = ?, quote_source = ?, price_updated_at = ? WHERE id = ?`,
+        params: [q.price, q.sourceLabel, today, q.assetId],
+      });
+    }
     updatedCount += 1;
   }
 
@@ -443,6 +517,14 @@ export async function recordInvestmentTrade(
 export async function deleteInvestmentAsset(id: string): Promise<void> {
   const db = await getDb();
   await db.executeBatch([
+    {
+      sql: `DELETE FROM dca_executions WHERE target_asset_id = ? OR cash_asset_id = ?`,
+      params: [id, id],
+    },
+    {
+      sql: `DELETE FROM dca_plans WHERE target_asset_id = ? OR cash_asset_id = ?`,
+      params: [id, id],
+    },
     { sql: `DELETE FROM investment_trades WHERE asset_id = ?`, params: [id] },
     { sql: `DELETE FROM investment_assets WHERE id = ?`, params: [id] },
   ]);
@@ -467,33 +549,46 @@ export async function getPortfolioSummary(): Promise<PortfolioSummary> {
   ]);
 
   const totalBudgetCny = Math.max(1, settings.portfolioTotalBudgetCny || 100000);
-  const valuations: AssetValuation[] = [];
+  const rawValuations: Omit<AssetValuation, 'sectorShareRatio'>[] = [];
   let stocksMarketValueCny = 0;
   let stocksCostCny = 0;
+  let bondsMarketValueCny = 0;
+  let bondsCostCny = 0;
   let goldMarketValueCny = 0;
   let goldCostCny = 0;
   let goldTotalGrams = 0;
   let goldWeightedPriceNum = 0;
+  let cashMarketValueCny = 0;
+  let cashCostCny = 0;
 
   for (const asset of assets) {
     const fxRate = rates[asset.currency] || 1;
-    const costNative = roundTo(
-      asset.quantity * asset.avgCostPrice + asset.extraFeeTotal,
-      2
-    );
-    const marketValueNative = roundTo(asset.quantity * asset.currentPrice, 2);
-    const unrealizedPnlNative = roundTo(marketValueNative - costNative, 2);
+    const isCash = isCashAsset(asset.assetClass);
+    const isBond = isBondAsset(asset.assetClass);
+    const isGold = isGoldAsset(asset.assetClass);
+    const isStockFund = isStockOrFundAsset(asset.assetClass);
+
+    const costNative = isCash
+      ? roundTo(asset.quantity, 2)
+      : roundTo(asset.quantity * asset.avgCostPrice + asset.extraFeeTotal, 2);
+    const marketValueNative = isCash
+      ? roundTo(asset.quantity, 2)
+      : roundTo(asset.quantity * asset.currentPrice, 2);
+    const unrealizedPnlNative = isCash
+      ? 0
+      : roundTo(marketValueNative - costNative, 2);
     const costCny = roundTo(costNative * fxRate, 2);
     const marketValueCny = roundTo(marketValueNative * fxRate, 2);
-    const unrealizedPnlCny = roundTo(marketValueCny - costCny, 2);
-    const unrealizedPnlRate = costNative > 0 ? unrealizedPnlNative / costNative : 0;
+    const unrealizedPnlCny = isCash ? 0 : roundTo(marketValueCny - costCny, 2);
+    const unrealizedPnlRate =
+      !isCash && costNative > 0 ? unrealizedPnlNative / costNative : 0;
     const capUtilization =
       asset.targetCapCny && asset.targetCapCny > 0
         ? costCny / asset.targetCapCny
         : null;
     const budgetShareRatio = costCny / totalBudgetCny;
 
-    valuations.push({
+    rawValuations.push({
       asset,
       fxRateToCny: fxRate,
       costNative,
@@ -505,18 +600,60 @@ export async function getPortfolioSummary(): Promise<PortfolioSummary> {
       unrealizedPnlRate,
       capUtilization,
       budgetShareRatio,
+      isStockFundSector: isStockFund,
     });
 
-    if (isGoldAsset(asset.assetClass)) {
+    if (isCash) {
+      cashMarketValueCny += marketValueCny;
+      cashCostCny += costCny;
+    } else if (isGold) {
       goldMarketValueCny += marketValueCny;
       goldCostCny += costCny;
       goldTotalGrams += asset.quantity;
       goldWeightedPriceNum += asset.quantity * asset.avgCostPrice * fxRate;
+    } else if (isBond) {
+      bondsMarketValueCny += marketValueCny;
+      bondsCostCny += costCny;
     } else {
       stocksMarketValueCny += marketValueCny;
       stocksCostCny += costCny;
     }
   }
+
+  // Second pass: compute exact intra-sector share ratio (especially single stock/fund share within Stock/Fund sector)
+  const valuations: AssetValuation[] = rawValuations.map((v) => {
+    const cls = v.asset.assetClass;
+    let sectorShareRatio = 0;
+    if (isStockOrFundAsset(cls)) {
+      sectorShareRatio =
+        stocksMarketValueCny > 0
+          ? v.marketValueCny / stocksMarketValueCny
+          : stocksCostCny > 0
+            ? v.costCny / stocksCostCny
+            : 0;
+    } else if (isBondAsset(cls)) {
+      sectorShareRatio =
+        bondsMarketValueCny > 0
+          ? v.marketValueCny / bondsMarketValueCny
+          : bondsCostCny > 0
+            ? v.costCny / bondsCostCny
+            : 0;
+    } else if (isGoldAsset(cls)) {
+      sectorShareRatio =
+        goldMarketValueCny > 0
+          ? v.marketValueCny / goldMarketValueCny
+          : goldCostCny > 0
+            ? v.costCny / goldCostCny
+            : 0;
+    } else if (isCashAsset(cls)) {
+      sectorShareRatio =
+        cashMarketValueCny > 0 ? v.marketValueCny / cashMarketValueCny : 0;
+    }
+    return {
+      ...v,
+      sectorShareRatio,
+    };
+  });
 
   let totalRealizedPnlCny = 0;
   let totalFeeCny = 0;
@@ -526,11 +663,21 @@ export async function getPortfolioSummary(): Promise<PortfolioSummary> {
     totalFeeCny += Number(row.sum_fee ?? 0) * fx;
   }
 
-  const totalMarketValueCny = roundTo(stocksMarketValueCny + goldMarketValueCny, 2);
-  const totalCostCny = roundTo(stocksCostCny + goldCostCny, 2);
+  const totalMarketValueCny = roundTo(
+    stocksMarketValueCny +
+      bondsMarketValueCny +
+      goldMarketValueCny +
+      cashMarketValueCny,
+    2
+  );
+  const totalCostCny = roundTo(
+    stocksCostCny + bondsCostCny + goldCostCny + cashCostCny,
+    2
+  );
   const totalUnrealizedPnlCny = roundTo(totalMarketValueCny - totalCostCny, 2);
+  const nonCashCostCny = stocksCostCny + bondsCostCny + goldCostCny;
   const totalUnrealizedPnlRate =
-    totalCostCny > 0 ? totalUnrealizedPnlCny / totalCostCny : 0;
+    nonCashCostCny > 0 ? totalUnrealizedPnlCny / nonCashCostCny : 0;
 
   return {
     totalMarketValueCny,
@@ -543,22 +690,35 @@ export async function getPortfolioSummary(): Promise<PortfolioSummary> {
     totalPositionRatio: totalCostCny / totalBudgetCny,
     remainingBudgetCny: roundTo(totalBudgetCny - totalCostCny, 2),
     stocksTargetPct: settings.stocksTargetPct,
+    bondsTargetPct: settings.bondsTargetPct,
     goldTargetPct: settings.goldTargetPct,
+    cashTargetPct: settings.cashTargetPct,
     stocksBudgetRatio: stocksCostCny / totalBudgetCny,
+    bondsBudgetRatio: bondsCostCny / totalBudgetCny,
     goldBudgetRatio: goldCostCny / totalBudgetCny,
+    cashBudgetRatio: cashMarketValueCny / totalBudgetCny,
     stocksMarketValueCny: roundTo(stocksMarketValueCny, 2),
     stocksCostCny: roundTo(stocksCostCny, 2),
     stocksPnlCny: roundTo(stocksMarketValueCny - stocksCostCny, 2),
+    bondsMarketValueCny: roundTo(bondsMarketValueCny, 2),
+    bondsCostCny: roundTo(bondsCostCny, 2),
+    bondsPnlCny: roundTo(bondsMarketValueCny - bondsCostCny, 2),
     goldMarketValueCny: roundTo(goldMarketValueCny, 2),
     goldCostCny: roundTo(goldCostCny, 2),
     goldPnlCny: roundTo(goldMarketValueCny - goldCostCny, 2),
     goldTotalGrams: roundTo(goldTotalGrams, 3),
     goldWeightedAvgPriceCny:
       goldTotalGrams > 0 ? roundTo(goldWeightedPriceNum / goldTotalGrams, 2) : 0,
+    cashMarketValueCny: roundTo(cashMarketValueCny, 2),
+    cashCostCny: roundTo(cashCostCny, 2),
     stocksShareRatio:
       totalMarketValueCny > 0 ? stocksMarketValueCny / totalMarketValueCny : 0,
+    bondsShareRatio:
+      totalMarketValueCny > 0 ? bondsMarketValueCny / totalMarketValueCny : 0,
     goldShareRatio:
       totalMarketValueCny > 0 ? goldMarketValueCny / totalMarketValueCny : 0,
+    cashShareRatio:
+      totalMarketValueCny > 0 ? cashMarketValueCny / totalMarketValueCny : 0,
     valuations,
   };
 }

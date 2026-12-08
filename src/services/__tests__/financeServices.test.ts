@@ -1,4 +1,16 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+
+vi.mock('@capacitor/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@capacitor/core')>();
+  return {
+    ...actual,
+    CapacitorHttp: {
+      ...actual.CapacitorHttp,
+      get: vi.fn(),
+    },
+  };
+});
 import { createInMemoryTestDb } from '../../db/sqliteAdapter';
 import {
   computeExchangeRate,
@@ -18,18 +30,34 @@ import {
   createInvestmentAsset,
   getPortfolioSummary,
   recordInvestmentTrade,
+  refreshPortfolioLivePrices,
   updateAllGoldReferencePrice,
+  updateCashAssetBalance,
   updatePortfolioPositionPlan,
 } from '../portfolioService';
+import { createDcaPlan, processDueDcaPlans } from '../dcaService';
 import {
+  buildTencentQueryCandidates,
   buildTencentQueryKey,
+  containsGarbledChars,
+  decodeCapacitorBinaryText,
+  lookupSingleSymbolLiveQuote,
+  parseBocWhpjSellingRates,
+  parseCmbFxSellingRates,
+  parseTencentQuotesDetailed,
   parseTencentQuotesText,
+  resolveQuoteSourceLabel,
 } from '../quoteService';
 import { evaluateMathExpression, toMinor } from '../../utils/format';
+import { isTradingDay, listTradingDaysBetween } from '../../utils/tradingCalendar';
 
 describe('Finance Core Domain Services (Offline SQLite)', () => {
   beforeEach(async () => {
     await createInMemoryTestDb();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('evaluates quick-add arithmetic expressions safely', () => {
@@ -328,6 +356,7 @@ describe('Finance Core Domain Services (Offline SQLite)', () => {
       currentPrice: 1,
       targetCapCny: null,
       strategyNote: '',
+      quoteSource: '',
       priceUpdatedAt: '2026-11-28',
       sortOrder: 0,
     };
@@ -363,5 +392,488 @@ describe('Finance Core Domain Services (Offline SQLite)', () => {
     expect(parsed.get('hk00700')).toBe(352);
     expect(parsed.get('usNVDA')).toBe(150.49);
     expect(parsed.get('jj011452')).toBe(1.6658);
+  });
+
+  it('deducts personal income from monthly total spend (e.g. 5000 expense - 200 income = 4800)', async () => {
+    await updateMonthlyConfig({
+      yearMonth: '2026-12',
+      sgdToCnyRate: 5.31,
+      hkdToCnyRate: 0.92,
+      usdToCnyRate: 7.15,
+      budgetCnyMinor: toMinor(5000),
+      carryoverMinor: 0,
+      note: '',
+    });
+
+    await createTransaction({
+      txDate: '2026-12-02',
+      txType: 'EXPENSE',
+      amount: 5000,
+      currency: 'CNY',
+      categoryId: 'shopping',
+      quickTag: '购物',
+      accountId: 'wechat_lqt',
+    });
+
+    // Personal income defaults to deducting from monthly total spend
+    await createTransaction({
+      txDate: '2026-12-03',
+      txType: 'INCOME',
+      amount: 200,
+      currency: 'CNY',
+      categoryId: 'income_main',
+      quickTag: 'AA收款',
+      accountId: 'wechat_lqt',
+    });
+
+    // Custodial income must NOT deduct from monthly total spend
+    await createTransaction({
+      txDate: '2026-12-04',
+      txType: 'INCOME',
+      amount: 10000,
+      currency: 'CNY',
+      categoryId: 'income_main',
+      quickTag: '代管资金',
+      accountId: 'icbc_cn',
+      isCustodial: true,
+    });
+
+    const summary = await getMonthlyBudgetSummary('2026-12', '2026-12-07');
+    expect(summary.spentInBudgetCny).toBe(5000);
+    expect(summary.incomeDeductedCny).toBe(200);
+    expect(summary.netDailySpentCny).toBe(4800);
+    expect(summary.remainingCny).toBe(200);
+    expect(summary.incomeCustodialCny).toBe(10000);
+  });
+
+  it('tracks multi-currency cash positions and 3-pillar position percentages', async () => {
+    await updatePortfolioPositionPlan({
+      totalBudgetCny: 100000,
+      stocksTargetPct: 60,
+      goldTargetPct: 20,
+      cashTargetPct: 20,
+    });
+
+    await createInvestmentAsset({
+      assetClass: 'STOCK',
+      symbol: '510300',
+      name: '沪深300ETF',
+      market: 'CN',
+      currency: 'CNY',
+      quantity: 10000,
+      avgCostPrice: 4.0,
+      currentPrice: 4.2,
+    });
+
+    const cnyCash = await createInvestmentAsset({
+      assetClass: 'CASH',
+      symbol: 'CASH',
+      name: '货币基金',
+      market: 'CASH',
+      currency: 'CNY',
+      quantity: 15000,
+      avgCostPrice: 1,
+      currentPrice: 1,
+    });
+
+    // Deposit 5000 CNY into cash position -> 20000 CNY
+    await recordInvestmentTrade({
+      assetId: cnyCash.id,
+      tradeDate: '2026-12-05',
+      action: 'BUY',
+      quantity: 5000,
+      unitPrice: 1,
+    });
+
+    // Interest 88 CNY -> realized P/L
+    await recordInvestmentTrade({
+      assetId: cnyCash.id,
+      tradeDate: '2026-12-06',
+      action: 'DIVIDEND',
+      quantity: 1,
+      unitPrice: 88,
+    });
+
+    // USD cash 1000 * 7.15 = 7150 CNY
+    const usdCash = await createInvestmentAsset({
+      assetClass: 'CASH',
+      symbol: 'CASH',
+      name: '美元现金',
+      market: 'CASH',
+      currency: 'USD',
+      quantity: 1000,
+      avgCostPrice: 1,
+      currentPrice: 1,
+    });
+    await updateCashAssetBalance(usdCash.id, 1000);
+
+    const summary = await getPortfolioSummary();
+    expect(summary.cashMarketValueCny).toBeCloseTo(27150, 1);
+    expect(summary.cashBudgetRatio).toBeCloseTo(0.2715, 4);
+    expect(summary.cashTargetPct).toBe(20);
+    expect(summary.totalCostCny).toBeCloseTo(40000 + 27150, 1);
+    expect(summary.totalMarketValueCny).toBeCloseTo(42000 + 27150, 1);
+    expect(summary.totalUnrealizedPnlCny).toBeCloseTo(2000, 1);
+    expect(summary.totalRealizedPnlCny).toBeCloseTo(88, 1);
+  });
+
+  it('resolves Bond and A-share Fund live quote keys and identifies real-time sources', () => {
+    // A-share exchange ETF & LOF under FUND assetClass should prioritize sh/sz real-time quotes over stale jj NAV
+    expect(
+      buildTencentQueryCandidates({
+        assetClass: 'FUND',
+        market: 'CN',
+        symbol: '510300',
+      })
+    ).toEqual(['sh510300', 'jj510300']);
+    expect(
+      buildTencentQueryCandidates({
+        assetClass: 'FUND',
+        market: 'CN',
+        symbol: '159915',
+      })
+    ).toEqual(['sz159915', 'jj159915']);
+    expect(
+      buildTencentQueryCandidates({
+        assetClass: 'FUND',
+        market: 'CN',
+        symbol: '161725',
+      })
+    ).toEqual(['sz161725', 'jj161725']);
+    expect(
+      buildTencentQueryCandidates({
+        assetClass: 'FUND',
+        market: 'CN',
+        symbol: '011452',
+      })
+    ).toEqual(['jj011452']);
+
+    // Bond codes: Treasury (019547), Convertible Bond (113682 / 127045), Bond ETF (511260), Bond Fund (006662), US Bond ETF (TLT)
+    expect(
+      buildTencentQueryKey({ assetClass: 'BOND', market: 'CN', symbol: '019547' })
+    ).toBe('sh019547');
+    expect(
+      buildTencentQueryKey({ assetClass: 'BOND', market: 'CN', symbol: '113682' })
+    ).toBe('sh113682');
+    expect(
+      buildTencentQueryKey({ assetClass: 'BOND', market: 'CN', symbol: '127045' })
+    ).toBe('sz127045');
+    expect(
+      buildTencentQueryKey({ assetClass: 'BOND', market: 'CN', symbol: '511260' })
+    ).toBe('sh511260');
+    expect(
+      buildTencentQueryKey({ assetClass: 'BOND', market: 'CN', symbol: '006662' })
+    ).toBe('jj006662');
+    expect(
+      buildTencentQueryKey({ assetClass: 'BOND', market: 'US', symbol: 'TLT' })
+    ).toBe('usTLT');
+
+    // Construct a realistic 62+ field Tencent bond quote line with f[61] = ZQ-KZZ
+    const fields = new Array(65).fill('');
+    fields[0] = '1';
+    fields[1] = '益丰转债';
+    fields[2] = '113682';
+    fields[3] = '124.918';
+    fields[4] = '123.850';
+    fields[61] = 'ZQ-KZZ';
+    const rawBondText = [
+      `v_sh113682="${fields.join('~')}";`,
+      `v_jj006662="006662~易方达安悦超短债A~0.0000~0.0000~~1.0156~1.1968~0.0098~2026-12-04~";`,
+    ].join('\n');
+
+    const detailed = parseTencentQuotesDetailed(rawBondText);
+    const cb = detailed.get('sh113682')!;
+    expect(cb.name).toBe('益丰转债');
+    expect(cb.price).toBe(124.918);
+    expect(resolveQuoteSourceLabel(cb.key, cb.instrumentType, 'BOND')).toBe(
+      '上交所可转债实时行情'
+    );
+
+    const bf = detailed.get('jj006662')!;
+    expect(bf.name).toBe('易方达安悦超短债A');
+    expect(bf.price).toBe(1.0156);
+    expect(resolveQuoteSourceLabel(bf.key, bf.instrumentType, 'BOND')).toBe(
+      '天天/腾讯公募债基净值'
+    );
+  });
+
+  it('computes single stock/fund share within the Stock/Fund sector isolated from Bonds, Gold, and Cash', async () => {
+    await updatePortfolioPositionPlan({
+      totalBudgetCny: 100000,
+      stocksTargetPct: 50,
+      bondsTargetPct: 20,
+      goldTargetPct: 15,
+      cashTargetPct: 15,
+    });
+
+    const s1 = await createInvestmentAsset({
+      assetClass: 'STOCK',
+      symbol: '600519',
+      name: '贵州茅台',
+      market: 'CN',
+      currency: 'CNY',
+      quantity: 10,
+      avgCostPrice: 1400,
+      currentPrice: 1500, // Market value = 15,000
+    });
+    const f1 = await createInvestmentAsset({
+      assetClass: 'FUND',
+      symbol: '510300',
+      name: '沪深300ETF',
+      market: 'CN',
+      currency: 'CNY',
+      quantity: 1250,
+      avgCostPrice: 3.8,
+      currentPrice: 4.0, // Market value = 5,000
+    });
+    const b1 = await createInvestmentAsset({
+      assetClass: 'BOND',
+      symbol: '511260',
+      name: '十年国债ETF',
+      market: 'CN',
+      currency: 'CNY',
+      quantity: 100,
+      avgCostPrice: 135,
+      currentPrice: 136, // Market value = 13,600 (Bond sector, must NOT dilute Stock/Fund sector)
+    });
+    await createInvestmentAsset({
+      assetClass: 'CASH',
+      symbol: 'CASH',
+      name: '余额宝',
+      market: 'CASH',
+      currency: 'CNY',
+      quantity: 10000,
+      avgCostPrice: 1,
+      currentPrice: 1,
+    });
+
+    const summary = await getPortfolioSummary();
+    expect(summary.stocksMarketValueCny).toBe(20000);
+    expect(summary.bondsMarketValueCny).toBe(13600);
+    expect(summary.bondsTargetPct).toBe(20);
+
+    const vStock = summary.valuations.find((v) => v.asset.id === s1.id)!;
+    const vFund = summary.valuations.find((v) => v.asset.id === f1.id)!;
+    const vBond = summary.valuations.find((v) => v.asset.id === b1.id)!;
+
+    expect(vStock.isStockFundSector).toBe(true);
+    expect(vFund.isStockFundSector).toBe(true);
+    expect(vBond.isStockFundSector).toBe(false);
+    // 15,000 / 20,000 = 75% and 5,000 / 20,000 = 25%
+    expect(vStock.sectorShareRatio).toBeCloseTo(0.75, 4);
+    expect(vFund.sectorShareRatio).toBeCloseTo(0.25, 4);
+    expect(vBond.sectorShareRatio).toBeCloseTo(1.0, 4);
+  });
+
+  it('executes DCA automatically on trading days from selected cash source and skips weekends/holidays idempotently', async () => {
+    // Trading day calendar checks: 2026-12-04 (Fri) & 2026-12-07 (Mon) are trading days; 12-05/12-06 weekend; 10-01 National Day holiday
+    expect(isTradingDay('2026-12-04', 'CN')).toBe(true);
+    expect(isTradingDay('2026-12-05', 'CN')).toBe(false);
+    expect(isTradingDay('2026-12-06', 'CN')).toBe(false);
+    expect(isTradingDay('2026-12-07', 'CN')).toBe(true);
+    expect(isTradingDay('2026-10-01', 'CN')).toBe(false);
+    expect(listTradingDaysBetween('2026-12-04', '2026-12-07', 'CN')).toEqual([
+      '2026-12-04',
+      '2026-12-07',
+    ]);
+
+    const cash = await createInvestmentAsset({
+      assetClass: 'CASH',
+      symbol: 'CASH',
+      name: '余额宝现金池',
+      market: 'CASH',
+      currency: 'CNY',
+      quantity: 700,
+      avgCostPrice: 1,
+      currentPrice: 1,
+    });
+
+    const fund = await createInvestmentAsset({
+      assetClass: 'FUND',
+      symbol: '510300',
+      name: '沪深300ETF',
+      market: 'CN',
+      currency: 'CNY',
+      quantity: 100,
+      avgCostPrice: 4.0,
+      currentPrice: 4.0,
+    });
+
+    // Create DCA of 300 CNY/trading day starting 2026-12-04 without immediate run so we can test deterministic reference date
+    await createDcaPlan({
+      targetAssetId: fund.id,
+      cashAssetId: cash.id,
+      amountPerDay: 300,
+      feePerTrade: 0,
+      startDate: '2026-12-04',
+      runImmediatelyIfDue: false,
+    });
+
+    // Run as of Monday 2026-12-07 -> should execute Fri 12-04 and Mon 12-07 (2 trading days = 600 CNY deducted, 150 shares added)
+    const run1 = await processDueDcaPlans('2026-12-07');
+    expect(run1.executedCount).toBe(2);
+    expect(run1.totalInvestedCny).toBe(600);
+    expect(run1.insufficientWarnings).toHaveLength(0);
+
+    // Re-run on same day 2026-12-07 -> must be idempotent (0 executions)
+    const run2 = await processDueDcaPlans('2026-12-07');
+    expect(run2.executedCount).toBe(0);
+
+    const summaryAfter2 = await getPortfolioSummary();
+    const cashAfter2 = summaryAfter2.valuations.find(
+      (v) => v.asset.id === cash.id
+    )!;
+    const fundAfter2 = summaryAfter2.valuations.find(
+      (v) => v.asset.id === fund.id
+    )!;
+    expect(cashAfter2.asset.quantity).toBe(100); // 700 - 600
+    expect(fundAfter2.asset.quantity).toBe(250); // 100 + 75 + 75
+
+    // Next trading day Tue 2026-12-08 requires 300 CNY but cash only has 100 CNY -> safely warns without negative cash
+    const run3 = await processDueDcaPlans('2026-12-08');
+    expect(run3.executedCount).toBe(0);
+    expect(run3.insufficientWarnings.length).toBe(1);
+    const summaryAfter3 = await getPortfolioSummary();
+    expect(
+      summaryAfter3.valuations.find((v) => v.asset.id === cash.id)!.asset
+        .quantity
+    ).toBe(100);
+  });
+
+  it('parses real-time bank FX selling rates (售汇价 / 现汇卖出价) from BOC HTML and CMB JSON', () => {
+    const sampleBocHtml = `
+      <table>
+        <tr><th>货币名称</th><th>现汇买入价</th><th>现钞买入价</th><th>现汇卖出价</th><th>现钞卖出价</th><th>中行折算价</th><th>发布时间</th></tr>
+        <tr><td>港币</td><td>84.93</td><td>84.93</td><td>85.27</td><td>85.27</td><td>85.62</td><td>2026/12/07 14:19:39</td></tr>
+        <tr><td>新加坡元</td><td>512.87</td><td>512.87</td><td>516.73</td><td>516.73</td><td>515.99</td><td>2026/12/07 14:19:39</td></tr>
+        <tr><td>美元</td><td>665.47</td><td>665.47</td><td>668.27</td><td>668.27</td><td>670.73</td><td>2026/12/07 14:19:39</td></tr>
+      </table>
+    `;
+    const boc = parseBocWhpjSellingRates(sampleBocHtml);
+    expect(boc.SGD?.sellingRateCny).toBe(5.1673);
+    expect(boc.SGD?.buyingRateCny).toBe(5.1287);
+    expect(boc.HKD?.sellingRateCny).toBe(0.8527);
+    expect(boc.USD?.sellingRateCny).toBe(6.6827);
+
+    const sampleCmbJson = {
+      returnCode: 'SUC0000',
+      body: [
+        { ccyNbr: '新加坡元', rthOfr: '516.83', rthBid: '512.71', ratDat: '2026年12月07日', ratTim: '14:23:56' },
+        { ccyNbr: '港币', rthOfr: '85.27', rthBid: '84.93', ratDat: '2026年12月07日', ratTim: '14:23:56' },
+        { ccyNbr: '美元', rthOfr: '668.40', rthBid: '665.50', ratDat: '2026年12月07日', ratTim: '14:23:56' },
+      ],
+    };
+    const cmb = parseCmbFxSellingRates(sampleCmbJson);
+    expect(cmb.SGD?.sellingRateCny).toBe(5.1683);
+    expect(cmb.HKD?.sellingRateCny).toBe(0.8527);
+    expect(cmb.USD?.sellingRateCny).toBe(6.684);
+  });
+
+  it('decodes GBK Base64 binary responses on native Android without garbled Chinese fund names', async () => {
+    // Authentic GBK bytes of Tencent mutual fund lines Base64-encoded with 76-char line breaks (Android Base64.DEFAULT)
+    const gbkFundsBase64WithNewlines = [
+      'dl9qajAwMDAwMT0iMDAwMDAxfruqz8SzybOku+y6z34wLjAwMDB+MC4wMDAwfn4xLjAyMzB+My41',
+      'OTYwfi0wLjY3OTZ+MjAyNi0xMi0wN34iOwp2X2pqMDExNDUyPSIwMTE0NTJ+u6rMqbDYyPDWysG/',
+      's8mzpLvsus9DfjAuMDAwMH4wLjAwMDB+fjEuNTI0NX4xLjUyNDV+LTUuMzUxN34yMDI2LTEyLTA3',
+      'fiI7',
+    ].join('\n');
+
+    const decoded = decodeCapacitorBinaryText(
+      gbkFundsBase64WithNewlines,
+      'gbk',
+      { 'Content-Type': 'text/html; charset=GBK' }
+    );
+    expect(containsGarbledChars(decoded)).toBe(false);
+
+    const parsed = parseTencentQuotesDetailed(decoded);
+    expect(parsed.get('jj000001')?.name).toBe('华夏成长混合');
+    expect(parsed.get('jj000001')?.price).toBe(1.023);
+    expect(parsed.get('jj011452')?.name).toBe('华泰柏瑞质量成长混合C');
+    expect(parsed.get('jj011452')?.price).toBe(1.5245);
+
+    // End-to-end native lookup test verifying CapacitorHttp uses responseType: 'arraybuffer'
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const httpGetSpy = vi.mocked(CapacitorHttp.get);
+    httpGetSpy.mockResolvedValue({
+      status: 200,
+      url: 'https://qt.gtimg.cn/q=jj011452',
+      headers: { 'Content-Type': 'text/html; charset=GBK' },
+      data: gbkFundsBase64WithNewlines,
+    });
+
+    const lookup = await lookupSingleSymbolLiveQuote({
+      assetClass: 'FUND',
+      market: 'CN',
+      symbol: '011452',
+    });
+    expect(httpGetSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: 'https://qt.gtimg.cn/q=jj011452',
+        responseType: 'arraybuffer',
+      })
+    );
+    expect(lookup?.name).toBe('华泰柏瑞质量成长混合C');
+    expect(lookup?.price).toBe(1.5245);
+    expect(containsGarbledChars(lookup?.name ?? '')).toBe(false);
+
+    // Verify refreshPortfolioLivePrices repairs previously saved garbled names while preserving clean custom names
+    const garbledFund = await createInvestmentAsset({
+      assetClass: 'FUND',
+      symbol: '011452',
+      name: '\uFFFD\uFFFD质量成长混合C',
+      market: 'CN',
+      currency: 'CNY',
+      quantity: 100,
+      avgCostPrice: 1.5,
+      currentPrice: 1.5,
+    });
+    const customNamedEtf = await createInvestmentAsset({
+      assetClass: 'FUND',
+      symbol: '510300',
+      name: '我的沪深300定投',
+      market: 'CN',
+      currency: 'CNY',
+      quantity: 100,
+      avgCostPrice: 4.0,
+      currentPrice: 4.0,
+    });
+
+    const gbkEtfBase64 =
+      'dl9zaDUxMDMwMD0iMX67psnuMzAwRVRGu6rMqbDYyPB+NTEwMzAwfjQuMDg4fjQuMDYzIjs=';
+    httpGetSpy.mockImplementation(async (opts) => {
+      if (opts.url.includes('eastmoney')) {
+        return {
+          status: 200,
+          url: opts.url,
+          headers: { 'Content-Type': 'application/json' },
+          data: { data: { f43: 75000, f59: 2 } },
+        };
+      }
+      // Combine both GBK responses for batch query
+      const combined = Buffer.concat([
+        Buffer.from(gbkFundsBase64WithNewlines.replace(/\s+/g, ''), 'base64'),
+        Buffer.from('\n', 'ascii'),
+        Buffer.from(gbkEtfBase64, 'base64'),
+      ]).toString('base64');
+      return {
+        status: 200,
+        url: opts.url,
+        headers: { 'Content-Type': 'text/html; charset=GBK' },
+        data: combined,
+      };
+    });
+
+    await refreshPortfolioLivePrices();
+    const afterRefresh = await getPortfolioSummary();
+    const repaired = afterRefresh.valuations.find(
+      (v) => v.asset.id === garbledFund.id
+    )!;
+    const preserved = afterRefresh.valuations.find(
+      (v) => v.asset.id === customNamedEtf.id
+    )!;
+    expect(repaired.asset.name).toBe('华泰柏瑞质量成长混合C');
+    expect(repaired.asset.currentPrice).toBe(1.5245);
+    expect(preserved.asset.name).toBe('我的沪深300定投');
+    expect(preserved.asset.currentPrice).toBe(4.088);
   });
 });

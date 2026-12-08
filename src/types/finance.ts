@@ -9,9 +9,15 @@ export type TransactionType =
   | 'INCOME'
   | 'TRANSFER';
 
-export type AssetClass = 'STOCK' | 'FUND' | 'GOLD_PAPER' | 'GOLD_PHYSICAL';
+export type AssetClass =
+  | 'STOCK'
+  | 'FUND'
+  | 'BOND'
+  | 'GOLD_PAPER'
+  | 'GOLD_PHYSICAL'
+  | 'CASH';
 
-export type MarketCode = 'CN' | 'HK' | 'US' | 'GOLD_CN';
+export type MarketCode = 'CN' | 'HK' | 'US' | 'GOLD_CN' | 'CASH';
 
 export type TradeAction = 'BUY' | 'SELL' | 'DIVIDEND' | 'SNAPSHOT_ADJUST';
 
@@ -77,8 +83,9 @@ export interface MonthlyBudgetSummary {
   yearMonth: string;
   budgetTotalCny: number;
   spentInBudgetCny: number;
-  refundOffsetCny: number;
-  netDailySpentCny: number;
+  refundOffsetCny: number; // Deductible income that offsets monthly total spend
+  incomeDeductedCny: number; // Alias of refundOffsetCny for clarity
+  netDailySpentCny: number; // spentInBudgetCny - incomeDeductedCny
   fixedLargeCny: number;
   fixedLargeForeign: Record<ForeignCurrencyCode, number>;
   incomePersonalCny: number;
@@ -123,6 +130,15 @@ export interface ForeignHoldingPool {
   recordCount: number;
 }
 
+export interface LiveFxSellingRate {
+  currency: ForeignCurrencyCode;
+  sellingRateCny: number; // 1 Foreign = X CNY (银行现汇卖出价 / 售汇价)
+  buyingRateCny: number; // 1 Foreign = X CNY (银行现汇买入价 / 结汇参考)
+  sourceBank: string;
+  publishedAt: string;
+  fetchedAt: string;
+}
+
 export interface InvestmentAsset {
   id: string;
   assetClass: AssetClass;
@@ -130,12 +146,13 @@ export interface InvestmentAsset {
   name: string;
   market: MarketCode;
   currency: CurrencyCode;
-  quantity: number; // shares for stock/fund, grams for gold
-  avgCostPrice: number; // price per share or price per gram
+  quantity: number; // shares for stock/fund, units/lots for bond, grams for gold
+  avgCostPrice: number; // price per share/unit or price per gram
   extraFeeTotal: number; // cumulative commissions or gold craftsmanship fee
-  currentPrice: number; // latest manual unit price
+  currentPrice: number; // latest unit price
   targetCapCny: number | null;
   strategyNote: string;
+  quoteSource: string; // live quote source description e.g. 上交所可转债实时行情
   priceUpdatedAt: string;
   sortOrder: number;
 }
@@ -165,6 +182,8 @@ export interface AssetValuation {
   unrealizedPnlRate: number; // decimal e.g. 0.085 = +8.5%
   capUtilization: number | null; // costCny / targetCapCny
   budgetShareRatio: number; // costCny / portfolioTotalBudgetCny
+  sectorShareRatio: number; // marketValueCny / sectorMarketValueCny (fallback costCny / sectorCostCny)
+  isStockFundSector: boolean; // true for STOCK | FUND
 }
 
 export interface PortfolioSummary {
@@ -178,20 +197,67 @@ export interface PortfolioSummary {
   totalPositionRatio: number; // totalCostCny / totalBudgetCny
   remainingBudgetCny: number;
   stocksTargetPct: number;
+  bondsTargetPct: number;
   goldTargetPct: number;
+  cashTargetPct: number;
   stocksBudgetRatio: number; // stocksCostCny / totalBudgetCny
+  bondsBudgetRatio: number; // bondsCostCny / totalBudgetCny
   goldBudgetRatio: number; // goldCostCny / totalBudgetCny
+  cashBudgetRatio: number; // cashMarketValueCny / totalBudgetCny
   stocksMarketValueCny: number;
   stocksCostCny: number;
   stocksPnlCny: number;
+  bondsMarketValueCny: number;
+  bondsCostCny: number;
+  bondsPnlCny: number;
   goldMarketValueCny: number;
   goldCostCny: number;
   goldPnlCny: number;
   goldTotalGrams: number;
   goldWeightedAvgPriceCny: number;
+  cashMarketValueCny: number;
+  cashCostCny: number;
   stocksShareRatio: number;
+  bondsShareRatio: number;
   goldShareRatio: number;
+  cashShareRatio: number;
   valuations: AssetValuation[];
+}
+
+export interface DcaPlan {
+  id: string;
+  targetAssetId: string;
+  cashAssetId: string;
+  amountPerDay: number; // Deduction amount per trading day in targetAsset currency
+  feePerTrade: number; // Per-trade manual fee in targetAsset currency
+  startDate: string; // YYYY-MM-DD
+  lastExecutedDate: string | null; // YYYY-MM-DD
+  enabled: boolean;
+  totalExecutedCount: number;
+  totalExecutedAmount: number;
+  note: string;
+  createdAt: string;
+}
+
+export interface DcaExecutionRecord {
+  id: string;
+  planId: string;
+  tradeDate: string; // YYYY-MM-DD
+  targetAssetId: string;
+  cashAssetId: string;
+  deductedCashAmount: number;
+  investedAmount: number;
+  fee: number;
+  unitPrice: number;
+  purchasedQuantity: number;
+  createdAt: string;
+}
+
+export interface DcaAutoRunOutcome {
+  executedCount: number;
+  totalInvestedCny: number;
+  executedDetails: string[];
+  insufficientWarnings: string[];
 }
 
 export interface AppSettings {
@@ -200,5 +266,7 @@ export interface AppSettings {
   goldReferencePriceCny: number;
   portfolioTotalBudgetCny: number;
   stocksTargetPct: number;
+  bondsTargetPct: number;
   goldTargetPct: number;
+  cashTargetPct: number;
 }

@@ -53,14 +53,27 @@ export async function getAppSettings(): Promise<AppSettings> {
     `SELECT key, value FROM app_settings`
   );
   const map = new Map(rows.map((r) => [r.key, r.value]));
+  const stocksTargetPct = Number(map.get('stocksTargetPct') ?? 60);
+  const bondsTargetPct = Number(map.get('bondsTargetPct') ?? 0);
+  const goldTargetPct = Number(map.get('goldTargetPct') ?? 20);
+  const fallbackCashPct = Math.max(
+    0,
+    roundTo(100 - stocksTargetPct - bondsTargetPct - goldTargetPct, 1)
+  );
+  const cashTargetPct = map.has('cashTargetPct')
+    ? Number(map.get('cashTargetPct'))
+    : fallbackCashPct;
+
   return {
     pnlColorScheme:
       (map.get('pnlColorScheme') as PnLColorScheme) ?? 'CN_RED_UP',
     defaultMonthlyBudgetCny: Number(map.get('defaultMonthlyBudgetCny') ?? 4000),
     goldReferencePriceCny: Number(map.get('goldReferencePriceCny') ?? 782),
     portfolioTotalBudgetCny: Number(map.get('portfolioTotalBudgetCny') ?? 100000),
-    stocksTargetPct: Number(map.get('stocksTargetPct') ?? 70),
-    goldTargetPct: Number(map.get('goldTargetPct') ?? 30),
+    stocksTargetPct,
+    bondsTargetPct,
+    goldTargetPct,
+    cashTargetPct,
   };
 }
 
@@ -170,6 +183,21 @@ export async function syncCurrencyRateToMonth(
   return updated;
 }
 
+export async function syncAllSellingRatesToMonth(
+  yearMonth: string,
+  rates: Record<ForeignCurrencyCode, number>
+): Promise<MonthlyConfig> {
+  const cfg = await getOrCreateMonthlyConfig(yearMonth);
+  const updated: MonthlyConfig = {
+    ...cfg,
+    sgdToCnyRate: rates.SGD > 0 ? roundTo(rates.SGD, 4) : cfg.sgdToCnyRate,
+    hkdToCnyRate: rates.HKD > 0 ? roundTo(rates.HKD, 4) : cfg.hkdToCnyRate,
+    usdToCnyRate: rates.USD > 0 ? roundTo(rates.USD, 4) : cfg.usdToCnyRate,
+  };
+  await updateMonthlyConfig(updated);
+  return updated;
+}
+
 export function getRateForCurrencyFromMonth(
   config: MonthlyConfig,
   currency: CurrencyCode
@@ -225,7 +253,9 @@ export async function createTransaction(
   const inBudget =
     input.inBudget !== undefined
       ? input.inBudget
-      : input.txType === 'EXPENSE' || input.txType === 'REFUND';
+      : input.txType === 'EXPENSE' ||
+        input.txType === 'REFUND' ||
+        (input.txType === 'INCOME' && !input.isCustodial);
 
   const id = generateId('tx');
   const createdAt = new Date().toISOString();
@@ -432,6 +462,7 @@ export async function getMonthlyBudgetSummary(
         unsettledCount += 1;
       }
     } else if (tx.txType === 'REFUND') {
+      incomePersonalMinor += tx.amountCnyMinor;
       if (tx.inBudget) {
         refundOffsetMinor += tx.amountCnyMinor;
       }
@@ -440,6 +471,9 @@ export async function getMonthlyBudgetSummary(
         incomeCustodialMinor += tx.amountCnyMinor;
       } else {
         incomePersonalMinor += tx.amountCnyMinor;
+        if (tx.inBudget) {
+          refundOffsetMinor += tx.amountCnyMinor;
+        }
       }
     }
   }
@@ -458,6 +492,7 @@ export async function getMonthlyBudgetSummary(
     budgetTotalCny,
     spentInBudgetCny,
     refundOffsetCny,
+    incomeDeductedCny: refundOffsetCny,
     netDailySpentCny,
     fixedLargeCny: fromMinor(fixedLargeCnyMinor),
     fixedLargeForeign: {
